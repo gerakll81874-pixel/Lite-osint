@@ -22,6 +22,8 @@ FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_FILE = "osint_bot.db"
 
+user_states = {}
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
@@ -214,25 +216,53 @@ async def process_message(session, msg):
         text = msg.get("text", "").strip()
         if not text: return
         
+        state = user_states.get(chat_id)
+
         if text == "ℹ️ Помощь" or text == "/start":
+            user_states[chat_id] = None
             kb = main_keyboard()
             await send(session, chat_id, "OSINT BOT v2\nВыбери действие на клавиатуре или используй команды:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n\nМожно отправить фото (EXIF + OCR).", kb)
             return
             
         if text == "👤 Поиск по нику":
+            user_states[chat_id] = "user"
             await send(session, chat_id, "Напиши ник (без @):")
             return
         if text == "📱 Поиск по номеру":
+            user_states[chat_id] = "phone"
             await send(session, chat_id, "Напиши номер телефона:")
             return
         if text == "🔍 Поиск в сети":
+            user_states[chat_id] = "search"
             await send(session, chat_id, "Что искать в сети?")
             return
         if text == "🌐 IP Инфо":
+            user_states[chat_id] = "ip"
             await send(session, chat_id, "Введи IP-адрес:")
             return
         if text == "🕸 Граф связей":
+            user_states[chat_id] = "graph"
             await send(session, chat_id, "Введи цель (ник/номер) для поиска связей:")
+            return
+
+        if state:
+            user_states[chat_id] = None
+            if state == "user":
+                await send(session, chat_id, "🔎 Ищу ник...")
+                await send(session, chat_id, f"👤 {text}\n\n{await check_username(session, text)}")
+            elif state == "phone":
+                await send(session, chat_id, "🔍...")
+                clean = re.sub(r'\D', '', text)
+                res = await search_all(session, f'"{clean}"', ["vk.com", "ok.ru", "avito.ru"])
+                await send(session, chat_id, f"📱 {text}\n\n{res}")
+            elif state == "search":
+                await send(session, chat_id, "🔍...")
+                await send(session, chat_id, f"🔗 {text}\n\n{await search_all(session, text)}")
+            elif state == "ip":
+                await send(session, chat_id, "🌐 Запрос...")
+                await send(session, chat_id, await get_ip_info(session, text))
+            elif state == "graph":
+                await send(session, chat_id, f"🕸 Связи для {text}:\n\n{get_graph(text)}")
             return
 
         if not text.startswith("/"): 
@@ -242,13 +272,16 @@ async def process_message(session, msg):
         cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
         if cmd == "/user" and arg:
-            await send(session, chat_id, "🔎 Ищу ник..."); await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
+            await send(session, chat_id, "🔎 Ищу ник...")
+            await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
         elif cmd == "/ip" and arg:
-            await send(session, chat_id, "🌐 Запрос..."); await send(session, chat_id, await get_ip_info(session, arg))
+            await send(session, chat_id, "🌐 Запрос...")
+            await send(session, chat_id, await get_ip_info(session, arg))
         elif cmd == "/graph" and arg:
             await send(session, chat_id, f"🕸 Связи для {arg}:\n\n{get_graph(arg)}")
         elif cmd == "/search" and arg:
-            await send(session, chat_id, "🔍..."); await send(session, chat_id, f"🔗 {arg}\n\n{await search_all(session, arg)}")
+            await send(session, chat_id, "🔍...")
+            await send(session, chat_id, f"🔗 {arg}\n\n{await search_all(session, arg)}")
         elif cmd == "/phone" and arg:
             await send(session, chat_id, "🔍...")
             clean = re.sub(r'\D', '', arg)
