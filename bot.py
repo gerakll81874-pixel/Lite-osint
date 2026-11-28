@@ -5,6 +5,16 @@ from PIL import Image
 from PIL.ExifTags import TAGS, GPSTAGS
 from aiohttp import web
 import pytesseract
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+
+try:
+    pdfmetrics.registerFont(TTFont('DejaVu', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
+    PDF_FONT = 'DejaVu'
+except:
+    PDF_FONT = 'Helvetica'
 
 class GaiResolver(aiohttp.abc.AbstractResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
@@ -29,82 +39,97 @@ PARTNER_LINKS = [
     {"name": "🏟 Fan Connect", "url": "https://t.me/FanConnect_bot?start=_tgr_cOB2KIgyYThi"},
 ]
 
-user_states = {}
+SHERLOCK_SITES = {
+    "GitHub": "https://github.com/{}", "VK": "https://vk.com/{}", "Instagram": "https://www.instagram.com/{}/",
+    "TikTok": "https://www.tiktok.com/@{}", "Telegram": "https://t.me/{}", "Twitter": "https://twitter.com/{}",
+    "Reddit": "https://www.reddit.com/user/{}", "Steam": "https://steamcommunity.com/id/{}",
+    "Twitch": "https://www.twitch.tv/{}", "Pinterest": "https://www.pinterest.com/{}/",
+    "Pastebin": "https://pastebin.com/u/{}", "Flickr": "https://www.flickr.com/people/{}",
+    "SoundCloud": "https://soundcloud.com/{}", "YouTube": "https://www.youtube.com/@{}",
+    "DockerHub": "https://hub.docker.com/u/{}", "Medium": "https://medium.com/@{}",
+    "Behance": "https://www.behance.net/{}", "Dribbble": "https://dribbble.com/{}",
+    "DeviantArt": "https://www.deviantart.com/{}", "AboutMe": "https://about.me/{}"
+}
 
+user_states = {}
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.2210.91",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (X11; Fedora; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 13; SM-A536B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Android 14; Mobile; rv:121.0) Gecko/121.0 Firefox/121.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36 OPR/104.0.0.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36 Edg/117.0.2045.60",
 ]
 
 def get_headers():
     return {"User-Agent": random.choice(USER_AGENTS), "Accept-Language": "ru,en;q=0.9"}
 
 def main_keyboard():
-    return {
-        "keyboard": [
-            [{"text": "👤 Поиск по нику"}, {"text": "📱 Поиск по номеру"}],
-            [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
-            [{"text": "🕸 Граф связей"}, {"text": "ℹ️ Помощь"}]
-        ],
-        "resize_keyboard": True,
-        "is_persistent": True
-    }
+    return {"keyboard": [
+        [{"text": "👤 Поиск по нику"}, {"text": "📱 Поиск по номеру"}],
+        [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
+        [{"text": "🕸 Граф связей"}, {"text": "📄 PDF Отчет"}],
+        [{"text": "🕵️ Анализ текста"}, {"text": "ℹ️ Помощь"}]
+    ], "resize_keyboard": True, "is_persistent": True}
 
 def sub_keyboard():
-    kb = []
-    for link in PARTNER_LINKS:
-        kb.append([{"text": link["name"], "url": link["url"]}])
+    kb = [[{"text": l["name"], "url": l["url"]}] for l in PARTNER_LINKS]
     kb.append([{"text": "✅ Я подписался", "callback_data": "check_sub"}])
     return {"inline_keyboard": kb}
 
 def init_db():
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute('CREATE TABLE IF NOT EXISTS cache (query TEXT PRIMARY KEY, result TEXT, timestamp REAL)')
         c.execute('CREATE TABLE IF NOT EXISTS links (source TEXT, target TEXT, type TEXT, timestamp REAL)')
         conn.commit(); conn.close()
-    except Exception as e:
-        print(f"[DB ERR] {e}")
+    except Exception as e: print(f"[DB ERR] {e}")
 
 def get_cache(query, max_age=43200):
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("SELECT result, timestamp FROM cache WHERE query=?", (query,))
         row = c.fetchone(); conn.close()
         return row[0] if row and (time.time() - row[1] < max_age) else None
-    except:
-        return None
+    except: return None
 
 def set_cache(query, result):
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("INSERT OR REPLACE INTO cache (query, result, timestamp) VALUES (?, ?, ?)", (query, result, time.time()))
         conn.commit(); conn.close()
-    except:
-        pass
+    except: pass
 
 def add_link(source, target, link_type):
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("INSERT INTO links (source, target, type, timestamp) VALUES (?, ?, ?, ?)", (source, target, link_type, time.time()))
         conn.commit(); conn.close()
-    except:
-        pass
+    except: pass
 
 def get_graph(query):
     try:
-        conn = sqlite3.connect(DB_FILE)
-        c = conn.cursor()
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("SELECT target, type FROM links WHERE source=?", (query,))
         rows = c.fetchall(); conn.close()
         return "\n".join([f"[{r[1]}] {r[0]}" for r in rows]) if rows else "Связей не найдено."
-    except:
-        return "Ошибка чтения графа."
+    except: return "Ошибка чтения графа."
 
 def clean_links(urls):
     bad = ["duckduckgo.com", "bing.com", "google.com", "yandex", "s.yimg.com", ".css", ".js", ".png", ".jpg", ".svg", ".ico"]
@@ -148,7 +173,6 @@ async def search_all(session, q, sites=None):
     return res
 
 async def check_username(session, username):
-    platforms = {"GitHub": "https://github.com/{}", "VK": "https://vk.com/{}", "Instagram": "https://www.instagram.com/{}/", "TikTok": "https://www.tiktok.com/@{}", "Telegram": "https://t.me/{}"}
     found = []
     async def check_one(name, url_template):
         url = url_template.format(username)
@@ -157,8 +181,32 @@ async def check_username(session, username):
                 if r.status == 200:
                     found.append(f"✅ {name}: {url}"); add_link(username, url, name)
         except: pass
-    await asyncio.gather(*[check_one(k, v) for k, v in platforms.items()])
+    await asyncio.gather(*[check_one(k, v) for k, v in SHERLOCK_SITES.items()])
     return "\n".join(sorted(found)) if found else "Ничего не найдено."
+
+def analyze_text(text):
+    phones = re.findall(r'\+?\d{10,15}', text)
+    emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', text)
+    urls = re.findall(r'https?://[^\s]+', text)
+    res = []
+    if phones: res.append(f"📱 Телефоны: {', '.join(phones)}")
+    if emails: res.append(f"📧 Почты: {', '.join(emails)}")
+    if urls: res.append(f"🔗 Ссылки:\n" + "\n".join(urls))
+    return "\n\n".join(res) if res else "Ничего не найдено."
+
+def generate_pdf(target, data, filename):
+    c = canvas.Canvas(filename, pagesize=A4)
+    c.setFont(PDF_FONT, 16)
+    c.drawString(50, 800, f"OSINT Отчет: {target}")
+    c.setFont(PDF_FONT, 10)
+    c.drawString(50, 785, f"Дата: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    y = 760
+    for line in data.split("\n"):
+        if y < 50:
+            c.showPage(); c.setFont(PDF_FONT, 10); y = 800
+        c.drawString(50, y, line[:100])
+        y -= 15
+    c.save()
 
 async def get_ip_info(session, ip):
     try:
@@ -222,28 +270,31 @@ async def send(session, chat_id, text, reply_markup=None):
         try: await session.post(f"{API}/sendMessage", json=payload, timeout=10); break
         except: await asyncio.sleep(1)
 
+async def send_document(session, chat_id, filepath):
+    try:
+        with open(filepath, "rb") as f:
+            data = aiohttp.FormData()
+            data.add_field("chat_id", str(chat_id)); data.add_field("document", f)
+            await session.post(f"{API}/sendDocument", data=data, timeout=30)
+    except: pass
+
 async def process_callback(session, callback):
     try:
         chat_id = callback["message"]["chat"]["id"]
         msg_id = callback["message"]["message_id"]
-        data = callback.get("data")
-
-        if data == "check_sub":
-            await session.post(f"{API}/answerCallbackQuery", json={"callback_query_id": callback["id"], "text": "✅ Доступ открыт!", "show_alert": False})
+        if callback.get("data") == "check_sub":
+            await session.post(f"{API}/answerCallbackQuery", json={"callback_query_id": callback["id"], "text": "✅ Доступ открыт!"})
             await session.post(f"{API}/deleteMessage", json={"chat_id": chat_id, "message_id": msg_id})
             await send(session, chat_id, "Добро пожаловать! Выбери действие:", main_keyboard())
-    except Exception as e:
-        print(f"[CB ERR] {e}")
+    except Exception as e: print(f"[CB ERR] {e}")
 
 async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
-        
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
         
         text = msg.get("text", "").strip()
         if not text: return
-        
         state = user_states.get(chat_id)
 
         if text == "ℹ️ Помощь" or text == "/start":
@@ -251,41 +302,26 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            kb = main_keyboard()
-            await send(session, chat_id, "OSINT BOT v2\nВыбери действие на клавиатуре или используй команды:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n\nМожно отправить фото (EXIF + OCR).", kb)
+            await send(session, chat_id, "OSINT BOT v3\nДоступные действия на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>", main_keyboard())
             return
             
-        if text == "👤 Поиск по нику":
-            user_states[chat_id] = "user"
-            await send(session, chat_id, "Напиши ник (без @):")
-            return
-        if text == "📱 Поиск по номеру":
-            user_states[chat_id] = "phone"
-            await send(session, chat_id, "Напиши номер телефона:")
-            return
-        if text == "🔍 Поиск в сети":
-            user_states[chat_id] = "search"
-            await send(session, chat_id, "Что искать в сети?")
-            return
-        if text == "🌐 IP Инфо":
-            user_states[chat_id] = "ip"
-            await send(session, chat_id, "Введи IP-адрес:")
-            return
-        if text == "🕸 Граф связей":
-            user_states[chat_id] = "graph"
-            await send(session, chat_id, "Введи цель (ник/номер) для поиска связей:")
-            return
+        if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
+        if text == "📱 Поиск по номеру": user_states[chat_id] = "phone"; await send(session, chat_id, "Напиши номер телефона:"); return
+        if text == "🔍 Поиск в сети": user_states[chat_id] = "search"; await send(session, chat_id, "Что искать в сети?"); return
+        if text == "🌐 IP Инфо": user_states[chat_id] = "ip"; await send(session, chat_id, "Введи IP-адрес:"); return
+        if text == "🕸 Граф связей": user_states[chat_id] = "graph"; await send(session, chat_id, "Введи цель для графа:"); return
+        if text == "🕵️ Анализ текста": user_states[chat_id] = "check"; await send(session, chat_id, "Отправь текст для анализа:"); return
+        if text == "📄 PDF Отчет": user_states[chat_id] = "pdf"; await send(session, chat_id, "Введи цель (ник/номер) для PDF-отчета:"); return
 
         if state:
             user_states[chat_id] = None
             if state == "user":
-                await send(session, chat_id, "🔎 Ищу ник...")
+                await send(session, chat_id, "🔎 Ищу по всем площадкам (может занять 10-15 сек)...")
                 await send(session, chat_id, f"👤 {text}\n\n{await check_username(session, text)}")
             elif state == "phone":
                 await send(session, chat_id, "🔍...")
                 clean = re.sub(r'\D', '', text)
-                res = await search_all(session, f'"{clean}"', ["vk.com", "ok.ru", "avito.ru"])
-                await send(session, chat_id, f"📱 {text}\n\n{res}")
+                await send(session, chat_id, f"📱 {text}\n\n{await search_all(session, f'\"{clean}\"', ['vk.com', 'ok.ru', 'avito.ru'])}")
             elif state == "search":
                 await send(session, chat_id, "🔍...")
                 await send(session, chat_id, f"🔗 {text}\n\n{await search_all(session, text)}")
@@ -294,34 +330,55 @@ async def process_message(session, msg):
                 await send(session, chat_id, await get_ip_info(session, text))
             elif state == "graph":
                 await send(session, chat_id, f"🕸 Связи для {text}:\n\n{get_graph(text)}")
+            elif state == "check":
+                await send(session, chat_id, f"🕵️ Результат анализа:\n\n{analyze_text(text)}")
+            elif state == "pdf":
+                await send(session, chat_id, "📄 Собираю данные для PDF...")
+                socials = await check_username(session, text)
+                graph = get_graph(text)
+                search = await search_all(session, text)
+                report_text = f"Цель: {text}\n\nСоцсети:\n{socials}\n\nСвязи:\n{graph}\n\nПоиск:\n{search}"
+                fn = f"report_{chat_id}.pdf"
+                generate_pdf(text, report_text, fn)
+                await send_document(session, chat_id, fn)
+                os.remove(fn)
             return
 
-        if not text.startswith("/"): 
-            return
+        if not text.startswith("/"): return
 
         parts = text.split(maxsplit=1)
         cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
         if cmd == "/user" and arg:
-            await send(session, chat_id, "🔎 Ищу ник...")
+            await send(session, chat_id, "🔎 Ищу...")
             await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
         elif cmd == "/ip" and arg:
             await send(session, chat_id, "🌐 Запрос...")
             await send(session, chat_id, await get_ip_info(session, arg))
         elif cmd == "/graph" and arg:
             await send(session, chat_id, f"🕸 Связи для {arg}:\n\n{get_graph(arg)}")
+        elif cmd == "/check" and arg:
+            await send(session, chat_id, f"🕵️ Результат анализа:\n\n{analyze_text(arg)}")
         elif cmd == "/search" and arg:
             await send(session, chat_id, "🔍...")
             await send(session, chat_id, f"🔗 {arg}\n\n{await search_all(session, arg)}")
         elif cmd == "/phone" and arg:
             await send(session, chat_id, "🔍...")
             clean = re.sub(r'\D', '', arg)
-            res = await search_all(session, f'"{clean}"', ["vk.com", "ok.ru", "avito.ru"])
-            await send(session, chat_id, f"📱 {arg}\n\n{res}")
+            await send(session, chat_id, f"📱 {arg}\n\n{await search_all(session, f'\"{clean}\"', ['vk.com', 'ok.ru', 'avito.ru'])}")
         elif cmd == "/fio" and arg:
             await send(session, chat_id, "🔍...")
-            res = await search_all(session, arg, ["arbitr.ru", "fssp.gov.ru"])
-            await send(session, chat_id, f"👤 {arg}\n\n{res}")
+            await send(session, chat_id, f"👤 {arg}\n\n{await search_all(session, arg, ['arbitr.ru', 'fssp.gov.ru'])}")
+        elif cmd == "/pdf" and arg:
+            await send(session, chat_id, "📄 Собираю данные для PDF...")
+            socials = await check_username(session, arg)
+            graph = get_graph(arg)
+            search = await search_all(session, arg)
+            report_text = f"Цель: {arg}\n\nСоцсети:\n{socials}\n\nСвязи:\n{graph}\n\nПоиск:\n{search}"
+            fn = f"report_{chat_id}.pdf"
+            generate_pdf(arg, report_text, fn)
+            await send_document(session, chat_id, fn)
+            os.remove(fn)
         elif cmd == "/ping":
             await send(session, chat_id, "🏓 Pong!")
         else:
@@ -341,13 +398,11 @@ async def start_web_server():
         runner = web.AppRunner(app); await runner.setup()
         port = int(os.environ.get("PORT", 8080))
         await web.TCPSite(runner, "0.0.0.0", port).start()
-    except Exception as e:
-        print(f"[WEB ERR] {e}")
+    except Exception as e: print(f"[WEB ERR] {e}")
 
 async def main():
     init_db()
-    if not TOKEN:
-        print("Ошибка: BOT_TOKEN не задан!"); return
+    if not TOKEN: print("Ошибка: BOT_TOKEN не задан!"); return
     asyncio.create_task(start_web_server())
     offset = 0
     connector = aiohttp.TCPConnector(resolver=GaiResolver(), family=socket.AF_INET)
