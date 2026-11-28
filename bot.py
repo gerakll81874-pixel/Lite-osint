@@ -16,7 +16,7 @@ class GaiResolver(aiohttp.abc.AbstractResolver):
     async def close(self): pass
 
 socket.setdefaulttimeout(15)
-TOKEN = os.environ.get("BOT_TOKEN", "9234644628:AAF5uS4894OvSTzbUo99GIKNmFutXoXVZck")
+TOKEN = os.environ.get("BOT_TOKEN", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
@@ -30,6 +30,17 @@ USER_AGENTS = [
 
 def get_headers():
     return {"User-Agent": random.choice(USER_AGENTS), "Accept-Language": "ru,en;q=0.9"}
+
+def main_keyboard():
+    return {
+        "keyboard": [
+            [{"text": "👤 Поиск по нику"}, {"text": "📱 Поиск по номеру"}],
+            [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
+            [{"text": "🕸 Граф связей"}, {"text": "ℹ️ Помощь"}]
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True
+    }
 
 def init_db():
     try:
@@ -189,7 +200,8 @@ async def process_photo(session, chat_id, file_id):
 
 async def send(session, chat_id, text, reply_markup=None):
     payload = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
-    if reply_markup: payload["reply_markup"] = reply_markup
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup) if isinstance(reply_markup, dict) else reply_markup
     for _ in range(3):
         try: await session.post(f"{API}/sendMessage", json=payload, timeout=10); break
         except: await asyncio.sleep(1)
@@ -198,14 +210,38 @@ async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
+        
         text = msg.get("text", "").strip()
-        if not text.startswith("/"): return
+        if not text: return
+        
+        if text == "ℹ️ Помощь" or text == "/start":
+            kb = main_keyboard()
+            await send(session, chat_id, "OSINT BOT v2\nВыбери действие на клавиатуре или используй команды:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n\nМожно отправить фото (EXIF + OCR).", kb)
+            return
+            
+        if text == "👤 Поиск по нику":
+            await send(session, chat_id, "Напиши ник (без @):")
+            return
+        if text == "📱 Поиск по номеру":
+            await send(session, chat_id, "Напиши номер телефона:")
+            return
+        if text == "🔍 Поиск в сети":
+            await send(session, chat_id, "Что искать в сети?")
+            return
+        if text == "🌐 IP Инфо":
+            await send(session, chat_id, "Введи IP-адрес:")
+            return
+        if text == "🕸 Граф связей":
+            await send(session, chat_id, "Введи цель (ник/номер) для поиска связей:")
+            return
+
+        if not text.startswith("/"): 
+            return
+
         parts = text.split(maxsplit=1)
         cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
 
-        if cmd == "/start":
-            await send(session, chat_id, "OSINT BOT v2\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n\nМожно отправить фото (EXIF + OCR).")
-        elif cmd == "/user" and arg:
+        if cmd == "/user" and arg:
             await send(session, chat_id, "🔎 Ищу ник..."); await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
         elif cmd == "/ip" and arg:
             await send(session, chat_id, "🌐 Запрос..."); await send(session, chat_id, await get_ip_info(session, arg))
