@@ -22,6 +22,13 @@ FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_FILE = "osint_bot.db"
 
+PARTNER_LINKS = [
+    {"name": "🛒 Магазин одежды", "url": "https://t.me/clothesbystock_bot?start=_tgr_JDmL7Pg4OTRi"},
+    {"name": "🏎 Mini F1", "url": "https://t.me/miniF1_bot?start=_tgr_wnQzZo01ODli"},
+    {"name": "🎁 Giftonite", "url": "https://t.me/GiftoniteBot?start=_tgr_02rw4sI5YTA6"},
+    {"name": "🏟 Fan Connect", "url": "https://t.me/FanConnect_bot?start=_tgr_cOB2KIgyYThi"},
+]
+
 user_states = {}
 
 USER_AGENTS = [
@@ -43,6 +50,13 @@ def main_keyboard():
         "resize_keyboard": True,
         "is_persistent": True
     }
+
+def sub_keyboard():
+    kb = []
+    for link in PARTNER_LINKS:
+        kb.append([{"text": link["name"], "url": link["url"]}])
+    kb.append([{"text": "✅ Я подписался", "callback_data": "check_sub"}])
+    return {"inline_keyboard": kb}
 
 def init_db():
     try:
@@ -208,9 +222,23 @@ async def send(session, chat_id, text, reply_markup=None):
         try: await session.post(f"{API}/sendMessage", json=payload, timeout=10); break
         except: await asyncio.sleep(1)
 
+async def process_callback(session, callback):
+    try:
+        chat_id = callback["message"]["chat"]["id"]
+        msg_id = callback["message"]["message_id"]
+        data = callback.get("data")
+
+        if data == "check_sub":
+            await session.post(f"{API}/answerCallbackQuery", json={"callback_query_id": callback["id"], "text": "✅ Доступ открыт!", "show_alert": False})
+            await session.post(f"{API}/deleteMessage", json={"chat_id": chat_id, "message_id": msg_id})
+            await send(session, chat_id, "Добро пожаловать! Выбери действие:", main_keyboard())
+    except Exception as e:
+        print(f"[CB ERR] {e}")
+
 async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
+        
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
         
         text = msg.get("text", "").strip()
@@ -220,6 +248,9 @@ async def process_message(session, msg):
 
         if text == "ℹ️ Помощь" or text == "/start":
             user_states[chat_id] = None
+            if text == "/start":
+                await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
+                return
             kb = main_keyboard()
             await send(session, chat_id, "OSINT BOT v2\nВыбери действие на клавиатуре или используй команды:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n\nМожно отправить фото (EXIF + OCR).", kb)
             return
@@ -324,9 +355,11 @@ async def main():
         while True:
             try:
                 async with session.get(f"{API}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35) as r:
-                    for upd in (await r.json()).get("result", []):
+                    data = await r.json()
+                    for upd in data.get("result", []):
                         offset = upd["update_id"] + 1
                         if "message" in upd: asyncio.create_task(process_message(session, upd["message"]))
+                        elif "callback_query" in upd: asyncio.create_task(process_callback(session, upd["callback_query"]))
             except Exception as e:
                 print(f"Error polling: {e}"); await asyncio.sleep(3)
 
