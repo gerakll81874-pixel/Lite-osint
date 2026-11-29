@@ -30,7 +30,8 @@ socket.setdefaulttimeout(15)
 TOKEN = os.environ.get("BOT_TOKEN", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+
+ADMIN_ID = 5976578763
 DB_FILE = "osint_bot.db"
 LEAK_FILE = "leaks.txt"
 
@@ -95,6 +96,38 @@ def register_user(user_id, username):
         c.execute("INSERT OR IGNORE INTO users (user_id, username, joined) VALUES (?, ?, ?)", (user_id, username, time.time()))
         conn.commit(); conn.close()
     except: pass
+
+def is_banned(user_id):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT is_banned FROM users WHERE user_id=?", (user_id,))
+        row = c.fetchone(); conn.close()
+        return row and row[0] == 1
+    except: return False
+
+def set_ban(user_id, status):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("UPDATE users SET is_banned=? WHERE user_id=?", (1 if status else 0, user_id))
+        conn.commit(); conn.close()
+    except: pass
+
+def get_stats():
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM users"); total_users = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM users WHERE joined > ?", (time.time() - 86400,)); new_today = c.fetchone()[0]
+        conn.close()
+        return f"📊 Статистика:\n👥 Всего юзеров: {total_users}\n🆕 Новых за 24ч: {new_today}"
+    except: return "Ошибка статистики."
+
+def get_all_users():
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT user_id FROM users WHERE is_banned=0")
+        res = [r[0] for r in c.fetchall()]; conn.close()
+        return res
+    except: return []
 
 def get_cache(query, max_age=3600):
     try:
@@ -169,7 +202,7 @@ async def search_all(session, q, sites=None):
 
 async def check_username(session, username):
     cached = get_cache(f"sherlock:{username}")
-    if cached: return cached
+    if cached: return json.loads(cached)
     found = []
     async def check_one(name, url_template):
         url = url_template.format(username)
@@ -407,9 +440,34 @@ async def process_message(session, msg):
         user_id = msg["from"]["id"]
         register_user(user_id, msg["from"].get("username", "unknown"))
 
+        if is_banned(user_id):
+            await send(session, chat_id, "⛔ Вы забанены.")
+            return
+
+        text = msg.get("text", "").strip()
+
+        if user_id == ADMIN_ID:
+            if text == "/stats":
+                await send(session, chat_id, get_stats()); return
+            if text.startswith("/broadcast "):
+                b_msg = text.replace("/broadcast ", "")
+                users = get_all_users()
+                count = 0
+                for u in users:
+                    try: await session.post(f"{API}/sendMessage", json={"chat_id": u, "text": b_msg}, timeout=5); count += 1
+                    except: pass
+                await send(session, chat_id, f"✅ Отправлено {count}/{len(users)}"); return
+            if text.startswith("/ban "):
+                try: set_ban(int(text.split()[1]), True); await send(session, chat_id, "✅ Забанен.")
+                except: await send(session, chat_id, "❌ Ошибка.")
+                return
+            if text.startswith("/unban "):
+                try: set_ban(int(text.split()[1]), False); await send(session, chat_id, "✅ Разбанен.")
+                except: await send(session, chat_id, "❌ Ошибка.")
+                return
+
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
         
-        text = msg.get("text", "").strip()
         if not text: return
         state = user_states.get(chat_id)
 
