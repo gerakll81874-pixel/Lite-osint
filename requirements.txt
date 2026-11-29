@@ -3,3 +3,4 @@ pillow
 pytesseract
 reportlab
 python-whois
+dnspython
