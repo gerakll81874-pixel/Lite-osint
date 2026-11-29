@@ -1,7 +1,7 @@
-import asyncio, aiohttp, sqlite3, os, re, json, time, socket, random, tempfile, sys
+import asyncio, aiohttp, sqlite3, os, re, json, time, socket, random, tempfile, sys, math
 from urllib.parse import quote, unquote
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from PIL.ExifTags import TAGS, GPSTAGS
 from aiohttp import web
 import pytesseract
@@ -32,6 +32,7 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 DB_FILE = "osint_bot.db"
+LEAK_FILE = "leaks.txt"
 
 PARTNER_LINKS = [
     {"name": "🛒 Магазин одежды", "url": "https://t.me/clothesbystock_bot?start=_tgr_JDmL7Pg4OTRi"},
@@ -55,9 +56,8 @@ SHERLOCK_SITES = {
 user_states = {}
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
 ]
 
@@ -68,9 +68,10 @@ def main_keyboard():
     return {"keyboard": [
         [{"text": "👤 Поиск по нику"}, {"text": "📱 Поиск по номеру"}],
         [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
-        [{"text": "🕸 Граф связей"}, {"text": "📄 PDF Отчет"}],
+        [{"text": "🕸 Граф (картинка)"}, {"text": "📄 PDF Отчет"}],
         [{"text": "🕵️ Анализ текста"}, {"text": "📧 Утечки"}, {"text": "🌍 WHOIS"}],
-        [{"text": "📍 Карта по IP"}, {"text": "ℹ️ Помощь"}]
+        [{"text": "📍 Карта по IP"}, {"text": "📦 JSON Экспорт"}, {"text": "🎲 Челендж"}],
+        [{"text": "ℹ️ Помощь"}]
     ], "resize_keyboard": True, "is_persistent": True}
 
 def sub_keyboard():
@@ -83,35 +84,19 @@ def init_db():
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute('CREATE TABLE IF NOT EXISTS cache (query TEXT PRIMARY KEY, result TEXT, timestamp REAL)')
         c.execute('CREATE TABLE IF NOT EXISTS links (source TEXT, target TEXT, type TEXT, timestamp REAL)')
-        c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, last_active REAL, status TEXT DEFAULT "free")')
-        c.execute('CREATE TABLE IF NOT EXISTS whitelist (user_id INTEGER PRIMARY KEY)')
+        c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, joined REAL, is_banned INTEGER DEFAULT 0)')
+        c.execute('CREATE TABLE IF NOT EXISTS monitors (user_id INTEGER, keyword TEXT)')
         conn.commit(); conn.close()
     except Exception as e: print(f"[DB ERR] {e}")
 
-def is_admin(user_id): return user_id == ADMIN_ID
-def is_whitelisted(user_id):
+def register_user(user_id, username):
     try:
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
-        c.execute("SELECT 1 FROM whitelist WHERE user_id=?", (user_id,))
-        res = c.fetchone(); conn.close()
-        return bool(res)
-    except: return False
-
-def update_user(user_id):
-    try:
-        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
-        c.execute("INSERT OR REPLACE INTO users (user_id, last_active) VALUES (?, ?)", (user_id, time.time()))
+        c.execute("INSERT OR IGNORE INTO users (user_id, username, joined) VALUES (?, ?, ?)", (user_id, username, time.time()))
         conn.commit(); conn.close()
     except: pass
 
-def add_whitelist(user_id):
-    try:
-        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO whitelist (user_id) VALUES (?)", (user_id,))
-        conn.commit(); conn.close()
-    except: pass
-
-def get_cache(query, max_age=43200):
+def get_cache(query, max_age=3600):
     try:
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("SELECT result, timestamp FROM cache WHERE query=?", (query,))
@@ -133,13 +118,13 @@ def add_link(source, target, link_type):
         conn.commit(); conn.close()
     except: pass
 
-def get_graph(query):
+def get_graph_data(query):
     try:
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute("SELECT target, type FROM links WHERE source=?", (query,))
         rows = c.fetchall(); conn.close()
-        return "\n".join([f"[{r[1]}] {r[0]}" for r in rows]) if rows else "Связей не найдено."
-    except: return "Ошибка чтения графа."
+        return rows
+    except: return []
 
 def clean_links(urls):
     bad = ["duckduckgo.com", "bing.com", "google.com", "yandex", "s.yimg.com", ".css", ".js", ".png", ".jpg", ".svg", ".ico"]
@@ -183,16 +168,41 @@ async def search_all(session, q, sites=None):
     return res
 
 async def check_username(session, username):
+    cached = get_cache(f"sherlock:{username}")
+    if cached: return cached
     found = []
     async def check_one(name, url_template):
         url = url_template.format(username)
         try:
             async with session.get(url, headers=get_headers(), timeout=5, allow_redirects=True) as r:
                 if r.status == 200:
-                    found.append(f"✅ {name}: {url}"); add_link(username, url, name)
+                    found.append((name, url)); add_link(username, url, name)
         except: pass
     await asyncio.gather(*[check_one(k, v) for k, v in SHERLOCK_SITES.items()])
-    return "\n".join(sorted(found)) if found else "Ничего не найдено."
+    found.sort(key=lambda x: x[0])
+    set_cache(f"sherlock:{username}", json.dumps(found))
+    return found
+
+def draw_graph(center, nodes, filename):
+    W, H = 800, 800
+    img = Image.new("RGB", (W, H), "white")
+    draw = ImageDraw.Draw(img)
+    try: font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+    except: font = ImageFont.load_default()
+
+    cx, cy = W//2, H//2
+    draw.ellipse([cx-30, cy-30, cx+30, cy+30], fill="red")
+    draw.text((cx-20, cy-10), center[:10], fill="white", font=font)
+
+    radius = 250
+    for i, (name, url) in enumerate(nodes):
+        angle = (2 * math.pi * i) / len(nodes)
+        x = cx + radius * math.cos(angle)
+        y = cy + radius * math.sin(angle)
+        draw.line([(cx, cy), (x, y)], fill="gray", width=2)
+        draw.ellipse([x-20, y-20, x+20, y+20], fill="lightblue")
+        draw.text((x-15, y-8), name[:8], fill="black", font=font)
+    img.save(filename)
 
 def analyze_text(text):
     phones = re.findall(r'\+?\d{10,15}', text)
@@ -222,40 +232,54 @@ async def get_ip_info(session, ip):
     try:
         async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,as,query,lat,lon", timeout=5) as r:
             d = await r.json()
-            if d.get("status") == "success":
-                return d
+            if d.get("status") == "success": return d
     except: pass
     return None
 
 async def get_ip_map(session, ip):
-    try:
-        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,lat,lon,city,country", timeout=5) as r:
-            d = await r.json()
-            if d.get("status") == "success":
-                lat, lon = d['lat'], d['lon']
-                map_url = f"https://static-maps.yandex.ru/1.x/?ll={lon},{lat}&z=10&l=map&pt={lon},{lat},pm2rdm"
-                return f"📍 {d.get('city')}, {d.get('country')}\n{map_url}"
-    except: pass
+    d = await get_ip_info(session, ip)
+    if d and "lat" in d:
+        lat, lon = d['lat'], d['lon']
+        return f"📍 {d.get('city')}, {d.get('country')}\nhttps://static-maps.yandex.ru/1.x/?ll={lon},{lat}&z=10&l=map&pt={lon},{lat},pm2rdm"
     return "Не удалось получить карту."
 
 async def check_leaks(session, email):
+    local_found = []
+    if os.path.exists(LEAK_FILE):
+        try:
+            with open(LEAK_FILE, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if email in line:
+                        local_found.append(line.strip())
+                        if len(local_found) >= 5: break
+        except: pass
+    
+    res = ""
+    if local_found: res += "📂 Найдено в локальной базе:\n" + "\n".join(local_found) + "\n\n"
     try:
         async with session.get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email)}?truncateResponse=false", headers={"User-Agent": "OSINT-Bot"}, timeout=10) as r:
             if r.status == 200:
                 data = await r.json()
-                return "🚨 Найдено в утечках:\n" + "\n".join([f"- {b['Name']} ({b.get('BreachDate', 'N/A')})" for b in data[:10]])
+                res += "🚨 Публичные утечки:\n" + "\n".join([f"- {b['Name']} ({b.get('BreachDate', 'N/A')})" for b in data[:10]])
             elif r.status == 404:
-                return "✅ Email не найден в публичных утечках."
-            else:
-                return f"Ошибка API HIBP: {r.status} (возможно, нужен API-ключ)"
-    except Exception as e:
-        return f"Ошибка проверки: {e}"
+                res += "✅ В публичных утечках не найден."
+    except: pass
+    return res if res else "✅ Утечек не найдено."
 
-async def get_whois(domain):
+async def get_whois_info(domain):
     try:
         w = whois.whois(domain)
         if not w.domain_name: return "Домен не найден."
-        return f"🌍 Домен: {w.domain_name}\nРегистратор: {w.registrar}\nСоздан: {w.creation_date}\nИстекает: {w.expiration_date}\nСтрана: {w.country}"
+        res = f"🌍 Домен: {w.domain_name}\nРегистратор: {w.registrar}\nСоздан: {w.creation_date}\nИстекает: {w.expiration_date}\nСтрана: {w.country}\n"
+        try:
+            import dns.resolver
+            for rtype in ['A', 'MX', 'TXT']:
+                try:
+                    ans = dns.resolver.resolve(domain, rtype)
+                    res += f"\n{rtype}: " + ", ".join([str(r) for r in ans])
+                except: pass
+        except: pass
+        return res
     except Exception as e:
         return f"Ошибка WHOIS: {e}"
 
@@ -277,7 +301,7 @@ def get_exif_location(img_path):
     return None
 
 async def process_photo(session, chat_id, file_id):
-    await send(session, chat_id, "📸 Анализирую фото (OCR + EXIF)...")
+    await send(session, chat_id, "📸 Анализирую фото...")
     temp_path = None
     try:
         async with session.get(f"{API}/getFile?file_id={file_id}") as r:
@@ -293,7 +317,7 @@ async def process_photo(session, chat_id, file_id):
             text = pytesseract.image_to_string(Image.open(temp_path), lang="rus+eng").strip()
             ocr_res = f"📝 Текст:\n{text[:500]}" if text else "📝 Текста не найдено."
         except:
-            ocr_res = "📝 OCR: Ошибка распознавания."
+            ocr_res = "📝 OCR: Ошибка."
 
         msg = "📸 Анализ:\n\n"
         if exif_res: msg += exif_res + "\n\n"
@@ -311,6 +335,14 @@ async def send(session, chat_id, text, reply_markup=None):
     for _ in range(3):
         try: await session.post(f"{API}/sendMessage", json=payload, timeout=10); break
         except: await asyncio.sleep(1)
+
+async def send_photo(session, chat_id, filepath):
+    try:
+        with open(filepath, "rb") as f:
+            data = aiohttp.FormData()
+            data.add_field("chat_id", str(chat_id)); data.add_field("photo", f)
+            await session.post(f"{API}/sendPhoto", data=data, timeout=30)
+    except: pass
 
 async def send_document(session, chat_id, filepath):
     try:
@@ -330,19 +362,50 @@ async def process_callback(session, callback):
             await send(session, chat_id, "Добро пожаловать! Выбери действие:", main_keyboard())
     except Exception as e: print(f"[CB ERR] {e}")
 
+async def handle_inline(session, inline_query):
+    query_id = inline_query["id"]
+    query = inline_query["query"].strip()
+    if not query: return
+    found = await check_username(session, query)
+    results = []
+    if found:
+        text = f"🔍 Найдено для {query}:\n" + "\n".join([f"{n}: {u}" for n, u in found])
+        results.append({
+            "type": "article", "id": "1", "title": f"Результаты по {query}",
+            "description": f"Найдено на {len(found)} площадках",
+            "input_message_content": {"message_text": text}
+        })
+    else:
+        results.append({
+            "type": "article", "id": "1", "title": "Ничего не найдено",
+            "description": f"По нику {query} данных нет",
+            "input_message_content": {"message_text": f"По нику {query} ничего не найдено."}
+        })
+    await session.post(f"{API}/answerInlineQuery", json={"inline_query_id": query_id, "results": results, "cache_time": 300})
+
+async def monitor_task(session):
+    while True:
+        try:
+            conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+            c.execute("SELECT user_id, keyword FROM monitors")
+            rows = c.fetchall(); conn.close()
+            for uid, kw in rows:
+                res = await search_all(session, f"site:t.me {kw}")
+                if "Ничего не найдено." not in res:
+                    await send(session, uid, f"📡 Мониторинг '{kw}':\n{res[:1000]}")
+                    try:
+                        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+                        c.execute("DELETE FROM monitors WHERE user_id=? AND keyword=?", (uid, kw))
+                        conn.commit(); conn.close()
+                    except: pass
+        except: pass
+        await asyncio.sleep(3600)
+
 async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
         user_id = msg["from"]["id"]
-        update_user(user_id)
-
-        if is_admin(user_id) and msg.get("text", "").startswith("/adduser "):
-            try:
-                target = int(msg["text"].split()[1])
-                add_whitelist(target)
-                await send(session, chat_id, f"✅ Пользователь {target} добавлен в белый список.")
-            except: await send(session, chat_id, "❌ Ошибка. Используй: /adduser <id>")
-            return
+        register_user(user_id, msg["from"].get("username", "unknown"))
 
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
         
@@ -355,25 +418,31 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            await send(session, chat_id, "OSINT BOT v4\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>", main_keyboard())
+            await send(session, chat_id, "OSINT BOT v6\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>", main_keyboard())
             return
             
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
         if text == "📱 Поиск по номеру": user_states[chat_id] = "phone"; await send(session, chat_id, "Напиши номер телефона:"); return
         if text == "🔍 Поиск в сети": user_states[chat_id] = "search"; await send(session, chat_id, "Что искать в сети?"); return
         if text == "🌐 IP Инфо": user_states[chat_id] = "ip"; await send(session, chat_id, "Введи IP-адрес:"); return
-        if text == "🕸 Граф связей": user_states[chat_id] = "graph"; await send(session, chat_id, "Введи цель для графа:"); return
+        if text == "🕸 Граф (картинка)": user_states[chat_id] = "graph"; await send(session, chat_id, "Введи цель для графа:"); return
         if text == "🕵️ Анализ текста": user_states[chat_id] = "check"; await send(session, chat_id, "Отправь текст для анализа:"); return
         if text == "📄 PDF Отчет": user_states[chat_id] = "pdf"; await send(session, chat_id, "Введи цель (ник/номер) для PDF-отчета:"); return
         if text == "📧 Утечки": user_states[chat_id] = "leak"; await send(session, chat_id, "Введи email для проверки утечек:"); return
         if text == "🌍 WHOIS": user_states[chat_id] = "whois"; await send(session, chat_id, "Введи домен (например, google.com):"); return
         if text == "📍 Карта по IP": user_states[chat_id] = "map"; await send(session, chat_id, "Введи IP-адрес:"); return
+        if text == "📦 JSON Экспорт": user_states[chat_id] = "json"; await send(session, chat_id, "Введи цель для экспорта в JSON:"); return
+        if text == "🎲 Челендж":
+            challenge = random.choice(["github", "admin", "test", "hacker", "user", "root"])
+            await send(session, chat_id, f"🎲 Твой челендж: найди всю инфу по нику `{challenge}` за 5 минут!")
+            return
 
         if state:
             user_states[chat_id] = None
             if state == "user":
-                await send(session, chat_id, "🔎 Ищу по всем площадкам (может занять 10-15 сек)...")
-                await send(session, chat_id, f"👤 {text}\n\n{await check_username(session, text)}")
+                await send(session, chat_id, "🔎 Ищу по всем площадкам...")
+                found = await check_username(session, text)
+                await send(session, chat_id, f"👤 {text}\n\n{chr(10).join([f'✅ {n}: {u}' for n, u in found]) if found else 'Ничего не найдено.'}")
             elif state == "phone":
                 await send(session, chat_id, "🔍...")
                 clean = re.sub(r'\D', '', text)
@@ -386,33 +455,51 @@ async def process_message(session, msg):
             elif state == "ip":
                 await send(session, chat_id, "🌐 Запрос...")
                 d = await get_ip_info(session, text)
-                if d:
-                    await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nРегион: {d.get('regionName')}\nГород: {d.get('city')}\nПровайдер: {d.get('isp')}\nAS: {d.get('as')}")
-                else:
-                    await send(session, chat_id, "❌ Не удалось получить данные.")
+                if d: await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nГород: {d.get('city')}\nISP: {d.get('isp')}")
+                else: await send(session, chat_id, "❌ Ошибка.")
             elif state == "graph":
-                await send(session, chat_id, f"🕸 Связи для {text}:\n\n{get_graph(text)}")
+                await send(session, chat_id, "🕸 Строю граф...")
+                nodes = await check_username(session, text)
+                if nodes:
+                    fn = f"graph_{chat_id}.png"
+                    draw_graph(text, nodes, fn)
+                    await send_photo(session, chat_id, fn)
+                    os.remove(fn)
+                else: await send(session, chat_id, "Связей не найдено.")
             elif state == "check":
                 await send(session, chat_id, f"🕵️ Результат анализа:\n\n{analyze_text(text)}")
             elif state == "pdf":
                 await send(session, chat_id, "📄 Собираю данные для PDF...")
                 socials = await check_username(session, text)
-                graph = get_graph(text)
+                graph_rows = get_graph_data(text)
                 search = await search_all(session, text)
-                report_text = f"Цель: {text}\n\nСоцсети:\n{socials}\n\nСвязи:\n{graph}\n\nПоиск:\n{search}"
+                report_text = f"Цель: {text}\n\nСоцсети:\n" + "\n".join([f"{n}: {u}" for n, u in socials]) + f"\n\nСвязи:\n{graph_rows}\n\nПоиск:\n{search}"
                 fn = f"report_{chat_id}.pdf"
                 generate_pdf(text, report_text, fn)
                 await send_document(session, chat_id, fn)
                 os.remove(fn)
             elif state == "leak":
-                await send(session, chat_id, "📧 Проверяю утечки...")
+                await send(session, chat_id, "📧 Проверяю...")
                 await send(session, chat_id, f"📧 {text}\n\n{await check_leaks(session, text)}")
             elif state == "whois":
                 await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
-                await send(session, chat_id, await get_whois(text))
+                await send(session, chat_id, await get_whois_info(text))
             elif state == "map":
                 await send(session, chat_id, "🗺 Создаю карту...")
                 await send(session, chat_id, await get_ip_map(session, text))
+            elif state == "json":
+                await send(session, chat_id, "📦 Собираю JSON...")
+                socials = await check_username(session, text)
+                data = {
+                    "target": text,
+                    "socials": [{"name": n, "url": u} for n, u in socials],
+                    "graph": get_graph_data(text),
+                    "timestamp": datetime.now().isoformat()
+                }
+                fn = f"data_{chat_id}.json"
+                with open(fn, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=4)
+                await send_document(session, chat_id, fn)
+                os.remove(fn)
             return
 
         if not text.startswith("/"): return
@@ -422,16 +509,22 @@ async def process_message(session, msg):
 
         if cmd == "/user" and arg:
             await send(session, chat_id, "🔎 Ищу...")
-            await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
+            found = await check_username(session, arg)
+            await send(session, chat_id, f"👤 {arg}\n\n{chr(10).join([f'✅ {n}: {u}' for n, u in found]) if found else 'Ничего не найдено.'}")
         elif cmd == "/ip" and arg:
             await send(session, chat_id, "🌐 Запрос...")
             d = await get_ip_info(session, arg)
-            if d:
-                await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nРегион: {d.get('regionName')}\nГород: {d.get('city')}\nПровайдер: {d.get('isp')}\nAS: {d.get('as')}")
-            else:
-                await send(session, chat_id, "❌ Не удалось получить данные.")
+            if d: await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nГород: {d.get('city')}\nISP: {d.get('isp')}")
+            else: await send(session, chat_id, "❌ Ошибка.")
         elif cmd == "/graph" and arg:
-            await send(session, chat_id, f"🕸 Связи для {arg}:\n\n{get_graph(arg)}")
+            await send(session, chat_id, "🕸 Строю граф...")
+            nodes = await check_username(session, arg)
+            if nodes:
+                fn = f"graph_{chat_id}.png"
+                draw_graph(arg, nodes, fn)
+                await send_photo(session, chat_id, fn)
+                os.remove(fn)
+            else: await send(session, chat_id, "Связей не найдено.")
         elif cmd == "/check" and arg:
             await send(session, chat_id, f"🕵️ Результат анализа:\n\n{analyze_text(arg)}")
         elif cmd == "/search" and arg:
@@ -447,21 +540,41 @@ async def process_message(session, msg):
             await send(session, chat_id, "🔍...")
             await send(session, chat_id, f"👤 {arg}\n\n{await search_all(session, arg, ['arbitr.ru', 'fssp.gov.ru'])}")
         elif cmd == "/leak" and arg:
-            await send(session, chat_id, "📧 Проверяю утечки...")
+            await send(session, chat_id, "📧 Проверяю...")
             await send(session, chat_id, f"📧 {arg}\n\n{await check_leaks(session, arg)}")
         elif cmd == "/whois" and arg:
             await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
-            await send(session, chat_id, await get_whois(arg))
+            await send(session, chat_id, await get_whois_info(arg))
         elif cmd == "/pdf" and arg:
             await send(session, chat_id, "📄 Собираю данные для PDF...")
             socials = await check_username(session, arg)
-            graph = get_graph(arg)
+            graph_rows = get_graph_data(arg)
             search = await search_all(session, arg)
-            report_text = f"Цель: {arg}\n\nСоцсети:\n{socials}\n\nСвязи:\n{graph}\n\nПоиск:\n{search}"
+            report_text = f"Цель: {arg}\n\nСоцсети:\n" + "\n".join([f"{n}: {u}" for n, u in socials]) + f"\n\nСвязи:\n{graph_rows}\n\nПоиск:\n{search}"
             fn = f"report_{chat_id}.pdf"
             generate_pdf(arg, report_text, fn)
             await send_document(session, chat_id, fn)
             os.remove(fn)
+        elif cmd == "/json" and arg:
+            await send(session, chat_id, "📦 Собираю JSON...")
+            socials = await check_username(session, arg)
+            data = {
+                "target": arg,
+                "socials": [{"name": n, "url": u} for n, u in socials],
+                "graph": get_graph_data(arg),
+                "timestamp": datetime.now().isoformat()
+            }
+            fn = f"data_{chat_id}.json"
+            with open(fn, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=4)
+            await send_document(session, chat_id, fn)
+            os.remove(fn)
+        elif cmd == "/monitor" and arg:
+            try:
+                conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+                c.execute("INSERT INTO monitors (user_id, keyword) VALUES (?, ?)", (user_id, arg))
+                conn.commit(); conn.close()
+                await send(session, chat_id, f"📡 Мониторинг '{arg}' включен. Я буду искать это слово в Telegram-каналах каждый час.")
+            except: await send(session, chat_id, "❌ Ошибка включения мониторинга.")
         elif cmd == "/ping":
             await send(session, chat_id, "🏓 Pong!")
         else:
@@ -490,6 +603,7 @@ async def main():
     offset = 0
     connector = aiohttp.TCPConnector(resolver=GaiResolver(), family=socket.AF_INET)
     async with aiohttp.ClientSession(connector=connector) as session:
+        asyncio.create_task(monitor_task(session))
         while True:
             try:
                 async with session.get(f"{API}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=35) as r:
@@ -498,6 +612,7 @@ async def main():
                         offset = upd["update_id"] + 1
                         if "message" in upd: asyncio.create_task(process_message(session, upd["message"]))
                         elif "callback_query" in upd: asyncio.create_task(process_callback(session, upd["callback_query"]))
+                        elif "inline_query" in upd: asyncio.create_task(handle_inline(session, upd["inline_query"]))
             except Exception as e:
                 print(f"Error polling: {e}"); await asyncio.sleep(3)
 
