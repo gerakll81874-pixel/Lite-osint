@@ -2,3 +2,4 @@ aiohttp
 pillow
 pytesseract
 reportlab
+python-whois
