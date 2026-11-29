@@ -9,6 +9,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+import whois
 
 try:
     pdfmetrics.registerFont(TTFont('DejaVu', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
@@ -54,11 +55,9 @@ SHERLOCK_SITES = {
 user_states = {}
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/121.0",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
 ]
 
@@ -70,7 +69,8 @@ def main_keyboard():
         [{"text": "👤 Поиск по нику"}, {"text": "📱 Поиск по номеру"}],
         [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
         [{"text": "🕸 Граф связей"}, {"text": "📄 PDF Отчет"}],
-        [{"text": "🕵️ Анализ текста"}, {"text": "ℹ️ Помощь"}]
+        [{"text": "🕵️ Анализ текста"}, {"text": "📧 Утечки"}, {"text": "🌍 WHOIS"}],
+        [{"text": "📍 Карта по IP"}, {"text": "ℹ️ Помощь"}]
     ], "resize_keyboard": True, "is_persistent": True}
 
 def sub_keyboard():
@@ -83,8 +83,33 @@ def init_db():
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute('CREATE TABLE IF NOT EXISTS cache (query TEXT PRIMARY KEY, result TEXT, timestamp REAL)')
         c.execute('CREATE TABLE IF NOT EXISTS links (source TEXT, target TEXT, type TEXT, timestamp REAL)')
+        c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, last_active REAL, status TEXT DEFAULT "free")')
+        c.execute('CREATE TABLE IF NOT EXISTS whitelist (user_id INTEGER PRIMARY KEY)')
         conn.commit(); conn.close()
     except Exception as e: print(f"[DB ERR] {e}")
+
+def is_admin(user_id): return user_id == ADMIN_ID
+def is_whitelisted(user_id):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT 1 FROM whitelist WHERE user_id=?", (user_id,))
+        res = c.fetchone(); conn.close()
+        return bool(res)
+    except: return False
+
+def update_user(user_id):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO users (user_id, last_active) VALUES (?, ?)", (user_id, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def add_whitelist(user_id):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO whitelist (user_id) VALUES (?)", (user_id,))
+        conn.commit(); conn.close()
+    except: pass
 
 def get_cache(query, max_age=43200):
     try:
@@ -195,12 +220,44 @@ def generate_pdf(target, data, filename):
 
 async def get_ip_info(session, ip):
     try:
-        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,as,query", timeout=5) as r:
+        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,as,query,lat,lon", timeout=5) as r:
             d = await r.json()
             if d.get("status") == "success":
-                return f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nРегион: {d.get('regionName')}\nГород: {d.get('city')}\nПровайдер: {d.get('isp')}\nAS: {d.get('as')}"
+                return d
     except: pass
-    return "Не удалось получить данные."
+    return None
+
+async def get_ip_map(session, ip):
+    try:
+        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,lat,lon,city,country", timeout=5) as r:
+            d = await r.json()
+            if d.get("status") == "success":
+                lat, lon = d['lat'], d['lon']
+                map_url = f"https://static-maps.yandex.ru/1.x/?ll={lon},{lat}&z=10&l=map&pt={lon},{lat},pm2rdm"
+                return f"📍 {d.get('city')}, {d.get('country')}\n{map_url}"
+    except: pass
+    return "Не удалось получить карту."
+
+async def check_leaks(session, email):
+    try:
+        async with session.get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email)}?truncateResponse=false", headers={"User-Agent": "OSINT-Bot"}, timeout=10) as r:
+            if r.status == 200:
+                data = await r.json()
+                return "🚨 Найдено в утечках:\n" + "\n".join([f"- {b['Name']} ({b.get('BreachDate', 'N/A')})" for b in data[:10]])
+            elif r.status == 404:
+                return "✅ Email не найден в публичных утечках."
+            else:
+                return f"Ошибка API HIBP: {r.status} (возможно, нужен API-ключ)"
+    except Exception as e:
+        return f"Ошибка проверки: {e}"
+
+async def get_whois(domain):
+    try:
+        w = whois.whois(domain)
+        if not w.domain_name: return "Домен не найден."
+        return f"🌍 Домен: {w.domain_name}\nРегистратор: {w.registrar}\nСоздан: {w.creation_date}\nИстекает: {w.expiration_date}\nСтрана: {w.country}"
+    except Exception as e:
+        return f"Ошибка WHOIS: {e}"
 
 def get_exif_location(img_path):
     try:
@@ -276,6 +333,17 @@ async def process_callback(session, callback):
 async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
+        user_id = msg["from"]["id"]
+        update_user(user_id)
+
+        if is_admin(user_id) and msg.get("text", "").startswith("/adduser "):
+            try:
+                target = int(msg["text"].split()[1])
+                add_whitelist(target)
+                await send(session, chat_id, f"✅ Пользователь {target} добавлен в белый список.")
+            except: await send(session, chat_id, "❌ Ошибка. Используй: /adduser <id>")
+            return
+
         if "photo" in msg: return await process_photo(session, chat_id, msg["photo"][-1]["file_id"])
         
         text = msg.get("text", "").strip()
@@ -287,7 +355,7 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            await send(session, chat_id, "OSINT BOT v3\nДоступные действия на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>", main_keyboard())
+            await send(session, chat_id, "OSINT BOT v4\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>", main_keyboard())
             return
             
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
@@ -297,6 +365,9 @@ async def process_message(session, msg):
         if text == "🕸 Граф связей": user_states[chat_id] = "graph"; await send(session, chat_id, "Введи цель для графа:"); return
         if text == "🕵️ Анализ текста": user_states[chat_id] = "check"; await send(session, chat_id, "Отправь текст для анализа:"); return
         if text == "📄 PDF Отчет": user_states[chat_id] = "pdf"; await send(session, chat_id, "Введи цель (ник/номер) для PDF-отчета:"); return
+        if text == "📧 Утечки": user_states[chat_id] = "leak"; await send(session, chat_id, "Введи email для проверки утечек:"); return
+        if text == "🌍 WHOIS": user_states[chat_id] = "whois"; await send(session, chat_id, "Введи домен (например, google.com):"); return
+        if text == "📍 Карта по IP": user_states[chat_id] = "map"; await send(session, chat_id, "Введи IP-адрес:"); return
 
         if state:
             user_states[chat_id] = None
@@ -314,7 +385,11 @@ async def process_message(session, msg):
                 await send(session, chat_id, f"🔗 {text}\n\n{await search_all(session, text)}")
             elif state == "ip":
                 await send(session, chat_id, "🌐 Запрос...")
-                await send(session, chat_id, await get_ip_info(session, text))
+                d = await get_ip_info(session, text)
+                if d:
+                    await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nРегион: {d.get('regionName')}\nГород: {d.get('city')}\nПровайдер: {d.get('isp')}\nAS: {d.get('as')}")
+                else:
+                    await send(session, chat_id, "❌ Не удалось получить данные.")
             elif state == "graph":
                 await send(session, chat_id, f"🕸 Связи для {text}:\n\n{get_graph(text)}")
             elif state == "check":
@@ -329,6 +404,15 @@ async def process_message(session, msg):
                 generate_pdf(text, report_text, fn)
                 await send_document(session, chat_id, fn)
                 os.remove(fn)
+            elif state == "leak":
+                await send(session, chat_id, "📧 Проверяю утечки...")
+                await send(session, chat_id, f"📧 {text}\n\n{await check_leaks(session, text)}")
+            elif state == "whois":
+                await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
+                await send(session, chat_id, await get_whois(text))
+            elif state == "map":
+                await send(session, chat_id, "🗺 Создаю карту...")
+                await send(session, chat_id, await get_ip_map(session, text))
             return
 
         if not text.startswith("/"): return
@@ -341,7 +425,11 @@ async def process_message(session, msg):
             await send(session, chat_id, f"👤 {arg}\n\n{await check_username(session, arg)}")
         elif cmd == "/ip" and arg:
             await send(session, chat_id, "🌐 Запрос...")
-            await send(session, chat_id, await get_ip_info(session, arg))
+            d = await get_ip_info(session, arg)
+            if d:
+                await send(session, chat_id, f"🌐 IP: {d.get('query')}\nСтрана: {d.get('country')}\nРегион: {d.get('regionName')}\nГород: {d.get('city')}\nПровайдер: {d.get('isp')}\nAS: {d.get('as')}")
+            else:
+                await send(session, chat_id, "❌ Не удалось получить данные.")
         elif cmd == "/graph" and arg:
             await send(session, chat_id, f"🕸 Связи для {arg}:\n\n{get_graph(arg)}")
         elif cmd == "/check" and arg:
@@ -358,6 +446,12 @@ async def process_message(session, msg):
         elif cmd == "/fio" and arg:
             await send(session, chat_id, "🔍...")
             await send(session, chat_id, f"👤 {arg}\n\n{await search_all(session, arg, ['arbitr.ru', 'fssp.gov.ru'])}")
+        elif cmd == "/leak" and arg:
+            await send(session, chat_id, "📧 Проверяю утечки...")
+            await send(session, chat_id, f"📧 {arg}\n\n{await check_leaks(session, arg)}")
+        elif cmd == "/whois" and arg:
+            await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
+            await send(session, chat_id, await get_whois(arg))
         elif cmd == "/pdf" and arg:
             await send(session, chat_id, "📄 Собираю данные для PDF...")
             socials = await check_username(session, arg)
