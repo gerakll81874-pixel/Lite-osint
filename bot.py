@@ -30,7 +30,6 @@ socket.setdefaulttimeout(15)
 TOKEN = os.environ.get("BOT_TOKEN", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
-
 ADMIN_ID = 5976578763
 DB_FILE = "osint_bot.db"
 LEAK_FILE = "leaks.txt"
@@ -55,6 +54,9 @@ SHERLOCK_SITES = {
 }
 
 user_states = {}
+last_msg_time = {}
+spam_warnings = {}
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
@@ -438,7 +440,23 @@ async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
         user_id = msg["from"]["id"]
-        register_user(user_id, msg["from"].get("username", "unknown"))
+        username = msg["from"].get("username", "unknown")
+        register_user(user_id, username)
+
+        now = time.time()
+
+        if user_id != ADMIN_ID:
+            if user_id in spam_warnings and now < spam_warnings[user_id]:
+                return
+
+            if user_id in last_msg_time:
+                if now - last_msg_time[user_id] < 1.0:
+                    spam_warnings[user_id] = now + 60
+                    await send(session, chat_id, "⚠️ Не так быстро. Заблокирован на 1 минуту за спам.")
+                    if ADMIN_ID:
+                        await send(session, ADMIN_ID, f"🚨 Спам от {username} (ID: `{user_id}`)")
+                    return
+            last_msg_time[user_id] = now
 
         if is_banned(user_id):
             await send(session, chat_id, "⛔ Вы забанены.")
@@ -649,10 +667,14 @@ async def start_web_server():
     try:
         app = web.Application()
         app.router.add_get("/", handle_ping)
-        runner = web.AppRunner(app); await runner.setup()
-        port = int(os.environ.get("PORT", 8080))
-        await web.TCPSite(runner, "0.0.0.0", port).start()
-    except Exception as e: print(f"[WEB ERR] {e}")
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = int(os.environ.get("PORT", 10000))
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        print(f"Web server started on port {port}")
+    except Exception as e:
+        print(f"[WEB ERR] {e}")
 
 async def main():
     init_db()
