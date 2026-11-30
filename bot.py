@@ -73,8 +73,15 @@ def main_keyboard():
         [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
         [{"text": "🕸 Граф (картинка)"}, {"text": "📄 PDF Отчет"}],
         [{"text": "🕵️ Анализ текста"}, {"text": "📧 Утечки"}, {"text": "🌍 WHOIS"}],
-        [{"text": "💳 Банк. карта"}, {"text": "📦 JSON Экспорт"}, {"text": "📝 По документам"}],
+        [{"text": "💳 Карта (полный)"}, {"text": "📝 Документы"}, {"text": "📦 JSON Экспорт"}],
         [{"text": "🔗 Трансформация"}, {"text": "🛡 Shodan IP"}, {"text": "ℹ️ Помощь"}]
+    ], "resize_keyboard": True, "is_persistent": True}
+
+def doc_keyboard():
+    return {"keyboard": [
+        [{"text": "Поиск по ИНН"}, {"text": "Поиск по СНИЛС"}],
+        [{"text": "Поиск по паспорту"}, {"text": "Судебные дела"}],
+        [{"text": "⬅️ Назад в меню"}]
     ], "resize_keyboard": True, "is_persistent": True}
 
 def sub_keyboard():
@@ -87,15 +94,23 @@ def init_db():
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
         c.execute('CREATE TABLE IF NOT EXISTS cache (query TEXT PRIMARY KEY, result TEXT, timestamp REAL)')
         c.execute('CREATE TABLE IF NOT EXISTS links (source TEXT, target TEXT, type TEXT, timestamp REAL)')
-        c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, joined REAL, is_banned INTEGER DEFAULT 0)')
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, 
+            username TEXT, 
+            joined REAL, 
+            last_seen REAL, 
+            is_banned INTEGER DEFAULT 0
+        )''')
         c.execute('CREATE TABLE IF NOT EXISTS monitors (user_id INTEGER, keyword TEXT)')
         conn.commit(); conn.close()
     except Exception as e: print(f"[DB ERR] {e}")
 
-def register_user(user_id, username):
+def update_last_seen(user_id, username):
     try:
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
-        c.execute("INSERT OR IGNORE INTO users (user_id, username, joined) VALUES (?, ?, ?)", (user_id, username, time.time()))
+        now = time.time()
+        c.execute("INSERT INTO users (user_id, username, joined, last_seen) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET username=?, last_seen=?", 
+                  (user_id, username, now, now, username, now))
         conn.commit(); conn.close()
     except: pass
 
@@ -117,10 +132,12 @@ def set_ban(user_id, status):
 def get_stats():
     try:
         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM users"); total_users = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM users WHERE joined > ?", (time.time() - 86400,)); new_today = c.fetchone()[0]
+        now = time.time()
+        c.execute("SELECT COUNT(*) FROM users"); total = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM users WHERE last_seen > ?", (now - 300,)); online = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM users WHERE joined > ?", (now - 86400,)); today = c.fetchone()[0]
         conn.close()
-        return f"📊 Статистика:\n👥 Всего юзеров: {total_users}\n🆕 Новых за 24ч: {new_today}"
+        return f"📊 Статистика:\n👥 Всего юзеров: {total}\n🟢 Онлайн (5 мин): {online}\n🆕 Новых за 24ч: {today}"
     except: return "Ошибка статистики."
 
 def get_all_users():
@@ -171,7 +188,7 @@ def clean_links(urls):
         if any(b in u for b in bad) or len(u) >= 150: continue
         if u.startswith("//"): u = "https:" + u
         if u.startswith("http"): out.append(u)
-    return list(dict.fromkeys(out))[:15]
+    return list(dict.fromkeys(out))[:3]
 
 async def fetch_ddg(session, q):
     try:
@@ -224,7 +241,7 @@ async def search_all(session, q, sites=None):
     results = await asyncio.gather(*tasks)
     cleaned = clean_links([i for sub in results for i in sub])
     res = "\n".join(cleaned) if cleaned else "Ничего не найдено."
-    set_cache(f"search:{q}", res)
+    if cleaned: set_cache(f"search:{q}", res)
     return res
 
 async def check_username(session, username):
@@ -259,12 +276,33 @@ async def shodan_ip(session, ip):
     except: pass
     return "Не удалось получить данные Shodan."
 
-async def search_documents(session, query):
-    sites = [
-        "sudact.ru", "sudrf.ru", "arbitr.ru", "fssp.gov.ru",
-        "nalog.ru", "gosuslugi.ru", "zakupki.gov.ru", "kad.arbitr.ru"
-    ]
-    return await search_all(session, query, sites)
+async def transform_chain(session, query):
+    found = await check_username(session, query)
+    if not found:
+        return "Связей не найдено.", []
+    text = f"🔗 Трансформация для {query}:\n\n1️⃣ Найдено на площадках:\n"
+    for name, url in found[:5]:
+        text += f"- {name}\n"
+    
+    text += "\n2️⃣ Поиск по найденным URL:\n"
+    urls_to_check = [u for n, u in found[:2]]
+    search_res = ""
+    for u in urls_to_check:
+        res = await search_all(session, u)
+        search_res += f"По {u}:\n{res[:300]}\n\n"
+    
+    text += search_res
+    return text, found
+
+async def search_documents(session, query, dtype):
+    if dtype == "inn": q = f"{query} ИНН"
+    elif dtype == "snils": q = f"{query} СНИЛС"
+    elif dtype == "passport": q = f"{query} паспорт"
+    elif dtype == "sudy": q = f"{query} судебное дело"
+    else: q = query
+    
+    sites = ["sudact.ru", "sudrf.ru", "arbitr.ru", "fssp.gov.ru", "nalog.ru"]
+    return await search_all(session, q, sites)
 
 def luhn_check(card_num):
     digits = [int(d) for d in card_num if d.isdigit()]
@@ -279,7 +317,7 @@ def luhn_check(card_num):
 
 async def bin_check(session, card_num):
     card_num = re.sub(r'\D', '', card_num)
-    if len(card_num) < 6: return "❌ Неверный номер карты."
+    if len(card_num) < 13: return "❌ Введи полный номер карты (16 цифр)."
     bin_num = card_num[:6]
     brand = "Неизвестно"
     if bin_num.startswith("4"): brand = "Visa"
@@ -289,7 +327,7 @@ async def bin_check(session, card_num):
     elif bin_num.startswith("6"): brand = "Discover"
     elif bin_num.startswith(("2200", "2201", "2202", "2203", "2204")): brand = "Мир"
 
-    valid = luhn_check(card_num) if len(card_num) >= 13 else "Недостаточно цифр"
+    valid = luhn_check(card_num)
 
     try:
         async with session.get(f"https://binlist.net/json/{bin_num}", timeout=10) as r:
@@ -362,13 +400,6 @@ async def get_ip_info(session, ip):
             if d.get("status") == "success": return d
     except: pass
     return None
-
-async def get_ip_map(session, ip):
-    d = await get_ip_info(session, ip)
-    if d and "lat" in d:
-        lat, lon = d['lat'], d['lon']
-        return f"📍 {d.get('city')}, {d.get('country')}\nhttps://static-maps.yandex.ru/1.x/?ll={lon},{lat}&z=10&l=map&pt={lon},{lat},pm2rdm"
-    return "Не удалось получить карту."
 
 async def check_leaks(session, email):
     local_found = []
@@ -528,12 +559,24 @@ async def monitor_task(session):
         except: pass
         await asyncio.sleep(3600)
 
+async def cleanup_task():
+    while True:
+        await asyncio.sleep(86400) 
+        try:
+            now = time.time()
+            to_delete = [uid for uid, ts in last_msg_time.items() if now - ts > 86400]
+            for uid in to_delete:
+                last_msg_time.pop(uid, None)
+                spam_warnings.pop(uid, None)
+                user_states.pop(uid, None)
+        except: pass
+
 async def process_message(session, msg):
     try:
         chat_id = msg["chat"]["id"]
         user_id = msg["from"]["id"]
         username = msg["from"].get("username", "unknown")
-        register_user(user_id, username)
+        update_last_seen(user_id, username)
 
         now = time.time()
 
@@ -586,7 +629,7 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            await send(session, chat_id, "OSINT BOT v9\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>\n/transform <ник>\n/shodan <ip>\n/bin <карта>\n/documents <запрос>", main_keyboard())
+            await send(session, chat_id, "OSINT BOT v10.3\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>\n/transform <ник>\n/shodan <ip>\n/bin <карта>\n/doc <запрос>", main_keyboard())
             return
             
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
@@ -598,11 +641,26 @@ async def process_message(session, msg):
         if text == "📄 PDF Отчет": user_states[chat_id] = "pdf"; await send(session, chat_id, "Введи цель (ник/номер) для PDF-отчета:"); return
         if text == "📧 Утечки": user_states[chat_id] = "leak"; await send(session, chat_id, "Введи email для проверки утечек:"); return
         if text == "🌍 WHOIS": user_states[chat_id] = "whois"; await send(session, chat_id, "Введи домен (например, google.com):"); return
-        if text == "💳 Банк. карта": user_states[chat_id] = "card"; await send(session, chat_id, "Введи номер карты (можно частично):"); return
+        if text == "💳 Карта (полный)": user_states[chat_id] = "card"; await send(session, chat_id, "Введи полный 16-значный номер карты:"); return
         if text == "📦 JSON Экспорт": user_states[chat_id] = "json"; await send(session, chat_id, "Введи цель для экспорта в JSON:"); return
-        if text == "📝 По документам": user_states[chat_id] = "documents"; await send(session, chat_id, "Введи ФИО, ИНН, СНИЛС или название компании:"); return
         if text == "🔗 Трансформация": user_states[chat_id] = "transform"; await send(session, chat_id, "Введи ник для трансформации:"); return
         if text == "🛡 Shodan IP": user_states[chat_id] = "shodan"; await send(session, chat_id, "Введи IP-адрес для проверки через Shodan:"); return
+        
+        if text == "📝 Документы":
+            user_states[chat_id] = None
+            await send(session, chat_id, "Выбери тип документа:", doc_keyboard())
+            return
+            
+        if text in ["Поиск по ИНН", "Поиск по СНИЛС", "Поиск по паспорту", "Судебные дела"]:
+            dtype = "inn" if "ИНН" in text else "snils" if "СНИЛС" in text else "passport" if "паспорт" in text else "sudy"
+            user_states[chat_id] = f"doc_{dtype}"
+            await send(session, chat_id, "Введи данные для поиска:")
+            return
+            
+        if text == "⬅️ Назад в меню":
+            user_states[chat_id] = None
+            await send(session, chat_id, "Главное меню:", main_keyboard())
+            return
 
         if state:
             user_states[chat_id] = None
@@ -667,9 +725,11 @@ async def process_message(session, msg):
                 with open(fn, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=4)
                 await send_document(session, chat_id, fn)
                 os.remove(fn)
-            elif state == "documents":
-                await send(session, chat_id, "📝 Ищу по документам...")
-                await send(session, chat_id, f"📝 {text}\n\n{await search_documents(session, text)}")
+            elif state.startswith("doc_"):
+                dtype = state.replace("doc_", "")
+                await send(session, chat_id, "📝 Ищу...")
+                res = await search_documents(session, text, dtype)
+                await send(session, chat_id, f"📝 {text} ({dtype}):\n\n{res}")
             elif state == "transform":
                 await send(session, chat_id, "🔗 Запускаю трансформацию...")
                 text_res, found = await transform_chain(session, text)
@@ -730,9 +790,6 @@ async def process_message(session, msg):
         elif cmd == "/bin" and arg:
             await send(session, chat_id, "💳 Проверяю карту...")
             await send(session, chat_id, await bin_check(session, arg))
-        elif cmd == "/documents" and arg:
-            await send(session, chat_id, "📝 Ищу по документам...")
-            await send(session, chat_id, f"📝 {arg}\n\n{await search_documents(session, arg)}")
         elif cmd == "/pdf" and arg:
             await send(session, chat_id, "📄 Собираю данные для PDF...")
             socials = await check_username(session, arg)
@@ -775,6 +832,9 @@ async def process_message(session, msg):
         elif cmd == "/shodan" and arg:
             await send(session, chat_id, "🛡 Запрашиваю Shodan...")
             await send(session, chat_id, await shodan_ip(session, arg))
+        elif cmd == "/doc" and arg:
+            await send(session, chat_id, "📝 Ищу по документам...")
+            await send(session, chat_id, f"📝 {arg}\n\n{await search_documents(session, arg, 'general')}")
         elif cmd == "/ping":
             await send(session, chat_id, "🏓 Pong!")
         else:
@@ -804,6 +864,7 @@ async def main():
     init_db()
     if not TOKEN: print("Ошибка: BOT_TOKEN не задан!"); return
     asyncio.create_task(start_web_server())
+    asyncio.create_task(cleanup_task())
     offset = 0
     connector = aiohttp.TCPConnector(resolver=GaiResolver(), family=socket.AF_INET)
     async with aiohttp.ClientSession(connector=connector) as session:
