@@ -73,7 +73,7 @@ def main_keyboard():
         [{"text": "🔍 Поиск в сети"}, {"text": "🌐 IP Инфо"}],
         [{"text": "🕸 Граф (картинка)"}, {"text": "📄 PDF Отчет"}],
         [{"text": "🕵️ Анализ текста"}, {"text": "📧 Утечки"}, {"text": "🌍 WHOIS"}],
-        [{"text": "📍 Карта по IP"}, {"text": "📦 JSON Экспорт"}, {"text": "🎲 Челендж"}],
+        [{"text": "💳 Банк. карта"}, {"text": "📦 JSON Экспорт"}, {"text": "🎲 Челендж"}],
         [{"text": "🔗 Трансформация"}, {"text": "🛡 Shodan IP"}, {"text": "ℹ️ Помощь"}]
     ], "resize_keyboard": True, "is_persistent": True}
 
@@ -259,23 +259,49 @@ async def shodan_ip(session, ip):
     except: pass
     return "Не удалось получить данные Shodan."
 
-async def transform_chain(session, query):
-    found = await check_username(session, query)
-    if not found:
-        return "Связей не найдено.", []
-    text = f"🔗 Трансформация для {query}:\n\n1️⃣ Найдено на площадках:\n"
-    for name, url in found[:5]:
-        text += f"- {name}\n"
-    
-    text += "\n2️⃣ Поиск по найденным URL:\n"
-    urls_to_check = [u for n, u in found[:2]]
-    search_res = ""
-    for u in urls_to_check:
-        res = await search_all(session, u)
-        search_res += f"По {u}:\n{res[:300]}\n\n"
-    
-    text += search_res
-    return text, found
+def luhn_check(card_num):
+    digits = [int(d) for d in card_num if d.isdigit()]
+    odd = digits[-1::-2]
+    even = digits[-2::-2]
+    total = sum(odd)
+    for d in even:
+        d *= 2
+        if d > 9: d -= 9
+        total += d
+    return total % 10 == 0
+
+async def bin_check(session, card_num):
+    card_num = re.sub(r'\D', '', card_num)
+    if len(card_num) < 6: return "❌ Неверный номер карты."
+    bin_num = card_num[:6]
+    brand = "Неизвестно"
+    if bin_num.startswith("4"): brand = "Visa"
+    elif bin_num.startswith(("51", "52", "53", "54", "55")): brand = "Mastercard"
+    elif bin_num.startswith("2"): brand = "Mastercard"
+    elif bin_num.startswith(("34", "37")): brand = "American Express"
+    elif bin_num.startswith("6"): brand = "Discover"
+    elif bin_num.startswith(("2200", "2201", "2202", "2203", "2204")): brand = "Мир"
+
+    valid = luhn_check(card_num) if len(card_num) >= 13 else "Недостаточно цифр"
+
+    try:
+        async with session.get(f"https://binlist.net/json/{bin_num}", timeout=10) as r:
+            if r.status == 200:
+                d = await r.json()
+                bank = d.get("bank", {}).get("name", "Неизвестен")
+                country = d.get("country", {}).get("name", "Неизвестна")
+                scheme = d.get("scheme", brand)
+                ctype = d.get("type", "N/A")
+                level = d.get("brand", "N/A")
+                res = f"💳 BIN: {bin_num}\n"
+                res += f"🏦 Банк: {bank}\n"
+                res += f"🌍 Страна: {country}\n"
+                res += f"💳 Тип: {scheme} ({ctype})\n"
+                res += f"⭐ Уровень: {level}\n"
+                res += f"✅ Валидность (Luhn): {'Да' if valid else 'Нет'}"
+                return res
+    except: pass
+    return f"💳 BIN: {bin_num}\n🏦 Банк: {brand}\n✅ Валидность: {valid}"
 
 def draw_graph(center, nodes, filename):
     W, H = 800, 800
@@ -553,7 +579,7 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            await send(session, chat_id, "OSINT BOT v7\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>\n/transform <ник>\n/shodan <ip>", main_keyboard())
+            await send(session, chat_id, "OSINT BOT v8\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>\n/transform <ник>\n/shodan <ip>\n/bin <карта>", main_keyboard())
             return
             
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
@@ -565,7 +591,7 @@ async def process_message(session, msg):
         if text == "📄 PDF Отчет": user_states[chat_id] = "pdf"; await send(session, chat_id, "Введи цель (ник/номер) для PDF-отчета:"); return
         if text == "📧 Утечки": user_states[chat_id] = "leak"; await send(session, chat_id, "Введи email для проверки утечек:"); return
         if text == "🌍 WHOIS": user_states[chat_id] = "whois"; await send(session, chat_id, "Введи домен (например, google.com):"); return
-        if text == "📍 Карта по IP": user_states[chat_id] = "map"; await send(session, chat_id, "Введи IP-адрес:"); return
+        if text == "💳 Банк. карта": user_states[chat_id] = "card"; await send(session, chat_id, "Введи номер карты (можно частично):"); return
         if text == "📦 JSON Экспорт": user_states[chat_id] = "json"; await send(session, chat_id, "Введи цель для экспорта в JSON:"); return
         if text == "🎲 Челендж":
             challenge = random.choice(["github", "admin", "test", "hacker", "user", "root"])
@@ -621,9 +647,9 @@ async def process_message(session, msg):
             elif state == "whois":
                 await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
                 await send(session, chat_id, await get_whois_info(text))
-            elif state == "map":
-                await send(session, chat_id, "🗺 Создаю карту...")
-                await send(session, chat_id, await get_ip_map(session, text))
+            elif state == "card":
+                await send(session, chat_id, "💳 Проверяю карту...")
+                await send(session, chat_id, await bin_check(session, text))
             elif state == "json":
                 await send(session, chat_id, "📦 Собираю JSON...")
                 socials = await check_username(session, text)
@@ -694,6 +720,9 @@ async def process_message(session, msg):
         elif cmd == "/whois" and arg:
             await send(session, chat_id, "🌍 Запрашиваю WHOIS...")
             await send(session, chat_id, await get_whois_info(arg))
+        elif cmd == "/bin" and arg:
+            await send(session, chat_id, "💳 Проверяю карту...")
+            await send(session, chat_id, await bin_check(session, arg))
         elif cmd == "/pdf" and arg:
             await send(session, chat_id, "📄 Собираю данные для PDF...")
             socials = await check_username(session, arg)
