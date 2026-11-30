@@ -74,7 +74,7 @@ def main_keyboard():
         [{"text": "🕸 Граф (картинка)"}, {"text": "📄 PDF Отчет"}],
         [{"text": "🕵️ Анализ текста"}, {"text": "📧 Утечки"}, {"text": "🌍 WHOIS"}],
         [{"text": "📍 Карта по IP"}, {"text": "📦 JSON Экспорт"}, {"text": "🎲 Челендж"}],
-        [{"text": "ℹ️ Помощь"}]
+        [{"text": "🔗 Трансформация"}, {"text": "🛡 Shodan IP"}, {"text": "ℹ️ Помощь"}]
     ], "resize_keyboard": True, "is_persistent": True}
 
 def sub_keyboard():
@@ -189,13 +189,38 @@ async def fetch_bing(session, q):
     except: pass
     return []
 
+async def fetch_google(session, q):
+    try:
+        await asyncio.sleep(random.uniform(0.5, 1.5))
+        async with session.get(f"https://www.google.com/search?q={quote(q)}&num=10", headers=get_headers(), timeout=10) as r:
+            if r.status == 200: return re.findall(r'/url\?q=(https?://[^&"]+)', await r.text())
+    except: pass
+    return []
+
+async def fetch_yahoo(session, q):
+    try:
+        await asyncio.sleep(random.uniform(0.5, 1.5))
+        async with session.get(f"https://search.yahoo.com/search?p={quote(q)}", headers=get_headers(), timeout=10) as r:
+            if r.status == 200: return re.findall(r'href="(https?://[^"]+)"', await r.text())
+    except: pass
+    return []
+
 async def search_all(session, q, sites=None):
     cached = get_cache(f"search:{q}")
     if cached: return cached
-    tasks = [fetch_ddg(session, q), fetch_bing(session, q)]
+    
+    tasks = [
+        fetch_ddg(session, q), 
+        fetch_bing(session, q),
+        fetch_google(session, q),
+        fetch_yahoo(session, q)
+    ]
+    
     if sites:
         for s in sites:
-            tasks.append(fetch_ddg(session, f"{q} site:{s}")); tasks.append(fetch_bing(session, f"{q} site:{s}"))
+            tasks.append(fetch_ddg(session, f"{q} site:{s}"))
+            tasks.append(fetch_bing(session, f"{q} site:{s}"))
+            
     results = await asyncio.gather(*tasks)
     cleaned = clean_links([i for sub in results for i in sub])
     res = "\n".join(cleaned) if cleaned else "Ничего не найдено."
@@ -217,6 +242,40 @@ async def check_username(session, username):
     found.sort(key=lambda x: x[0])
     set_cache(f"sherlock:{username}", json.dumps(found))
     return found
+
+async def shodan_ip(session, ip):
+    try:
+        async with session.get(f"https://internetdb.shodan.io/{ip}", timeout=10) as r:
+            if r.status == 200:
+                d = await r.json()
+                ports = ", ".join(map(str, d.get("ports", [])))
+                cpes = ", ".join(d.get("cpes", []))
+                vulns = ", ".join(d.get("vulns", []))
+                res = f"🛡 Shodan для {ip}:\n"
+                res += f"🌐 Открытые порты: {ports if ports else 'Нет'}\n"
+                res += f"🖥 CPEs: {cpes if cpes else 'Нет'}\n"
+                res += f"⚠️ Уязвимости: {vulns if vulns else 'Нет'}"
+                return res
+    except: pass
+    return "Не удалось получить данные Shodan."
+
+async def transform_chain(session, query):
+    found = await check_username(session, query)
+    if not found:
+        return "Связей не найдено.", []
+    text = f"🔗 Трансформация для {query}:\n\n1️⃣ Найдено на площадках:\n"
+    for name, url in found[:5]:
+        text += f"- {name}\n"
+    
+    text += "\n2️⃣ Поиск по найденным URL:\n"
+    urls_to_check = [u for n, u in found[:2]]
+    search_res = ""
+    for u in urls_to_check:
+        res = await search_all(session, u)
+        search_res += f"По {u}:\n{res[:300]}\n\n"
+    
+    text += search_res
+    return text, found
 
 def draw_graph(center, nodes, filename):
     W, H = 800, 800
@@ -494,7 +553,7 @@ async def process_message(session, msg):
             if text == "/start":
                 await send(session, chat_id, "Для использования бота подпишись на партнёров ниже:", sub_keyboard())
                 return
-            await send(session, chat_id, "OSINT BOT v6\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>", main_keyboard())
+            await send(session, chat_id, "OSINT BOT v7\nВыбери действие на клавиатуре:\n/phone <номер>\n/fio <ФИО>\n/search <запрос>\n/user <ник>\n/ip <адрес>\n/graph <цель>\n/check <текст>\n/pdf <цель>\n/leak <email>\n/whois <домен>\n/json <цель>\n/monitor <слово>\n/transform <ник>\n/shodan <ip>", main_keyboard())
             return
             
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Напиши ник (без @):"); return
@@ -512,6 +571,8 @@ async def process_message(session, msg):
             challenge = random.choice(["github", "admin", "test", "hacker", "user", "root"])
             await send(session, chat_id, f"🎲 Твой челендж: найди всю инфу по нику `{challenge}` за 5 минут!")
             return
+        if text == "🔗 Трансформация": user_states[chat_id] = "transform"; await send(session, chat_id, "Введи ник для трансформации:"); return
+        if text == "🛡 Shodan IP": user_states[chat_id] = "shodan"; await send(session, chat_id, "Введи IP-адрес для проверки через Shodan:"); return
 
         if state:
             user_states[chat_id] = None
@@ -576,6 +637,18 @@ async def process_message(session, msg):
                 with open(fn, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=4)
                 await send_document(session, chat_id, fn)
                 os.remove(fn)
+            elif state == "transform":
+                await send(session, chat_id, "🔗 Запускаю трансформацию...")
+                text_res, found = await transform_chain(session, text)
+                await send(session, chat_id, text_res)
+                if found:
+                    fn = f"graph_{chat_id}.png"
+                    draw_graph(text, found, fn)
+                    await send_photo(session, chat_id, fn)
+                    os.remove(fn)
+            elif state == "shodan":
+                await send(session, chat_id, "🛡 Запрашиваю Shodan...")
+                await send(session, chat_id, await shodan_ip(session, text))
             return
 
         if not text.startswith("/"): return
@@ -651,6 +724,18 @@ async def process_message(session, msg):
                 conn.commit(); conn.close()
                 await send(session, chat_id, f"📡 Мониторинг '{arg}' включен. Я буду искать это слово в Telegram-каналах каждый час.")
             except: await send(session, chat_id, "❌ Ошибка включения мониторинга.")
+        elif cmd == "/transform" and arg:
+            await send(session, chat_id, "🔗 Запускаю трансформацию...")
+            text_res, found = await transform_chain(session, arg)
+            await send(session, chat_id, text_res)
+            if found:
+                fn = f"graph_{chat_id}.png"
+                draw_graph(arg, found, fn)
+                await send_photo(session, chat_id, fn)
+                os.remove(fn)
+        elif cmd == "/shodan" and arg:
+            await send(session, chat_id, "🛡 Запрашиваю Shodan...")
+            await send(session, chat_id, await shodan_ip(session, arg))
         elif cmd == "/ping":
             await send(session, chat_id, "🏓 Pong!")
         else:
