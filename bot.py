@@ -535,7 +535,8 @@ async def process_message(session, msg):
             elif state == "phone":
                 await send(session, chat_id, "🔍...")
                 clean = re.sub(r'\D', '', text)
-                await send(session, chat_id, f"📱 {text}\n\n{await search_all(session, f'\"{clean}\"', ['vk.com', 'ok.ru', 'avito.ru'])}")
+                phone_res = await search_all(session, '"' + clean + '"', ['vk.com', 'ok.ru', 'avito.ru'])
+                await send(session, chat_id, f"📱 {text}\n\n{phone_res}")
             elif state == "search":
                 await send(session, chat_id, "🔍...")
                 await send(session, chat_id, f"🔗 {text}\n\n{await search_all(session, text)}")
@@ -573,10 +574,13 @@ async def process_message(session, msg):
             d = await get_ip_info(session, arg)
             await send(session, chat_id, f"🌐 {d.get('query')}\n{d.get('country')} / {d.get('city')}\n{d.get('isp')}" if d else "❌")
         elif cmd == "/check" and arg: await send(session, chat_id, f"🕵️ {analyze_text(arg)}")
-        elif cmd == "/search" and arg: await send(session, chat_id, f"🔗 {arg}\n\n{await search_all(session, arg)}")
+        elif cmd == "/search" and arg:
+            search_res = await search_all(session, arg)
+            await send(session, chat_id, f"🔗 {arg}\n\n{search_res}")
         elif cmd == "/phone" and arg:
             clean = re.sub(r'\D', '', arg)
-            await send(session, chat_id, f"📱 {arg}\n\n{await search_all(session, f'\"{clean}\"', ['vk.com', 'ok.ru', 'avito.ru'])}")
+            phone_res = await search_all(session, '"' + clean + '"', ['vk.com', 'ok.ru', 'avito.ru'])
+            await send(session, chat_id, f"📱 {arg}\n\n{phone_res}")
         elif cmd == "/leak" and arg: await send(session, chat_id, f"📧 {arg}\n\n{await check_leaks(session, arg)}")
         elif cmd == "/whois" and arg: await send(session, chat_id, await get_whois_info(arg))
         elif cmd == "/bin" and arg: await send(session, chat_id, await bin_check(session, arg))
