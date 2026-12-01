@@ -44,6 +44,10 @@ class GaiResolver(aiohttp.abc.AbstractResolver):
 
 socket.setdefaulttimeout(15)
 
+RE_IP = re.compile(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$')
+RE_DOMAIN = re.compile(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
+RE_PHONE = re.compile(r'^\+?\d{10,15}$')
+
 SHERLOCK_SITES = {
     "GitHub": "https://github.com/{}", "VK": "https://vk.com/{}", "Instagram": "https://www.instagram.com/{}/",
     "TikTok": "https://www.tiktok.com/@{}", "Telegram": "https://t.me/{}", "Twitter": "https://twitter.com/{}",
@@ -382,10 +386,7 @@ async def urlscan_io(session, query):
                     lines = ["🔬 urlscan.io:"]
                     for res in results[:10]:
                         pg = res.get("page", {})
-                        t = pg.get("url", "")
-                        ip = pg.get("ip", "")
-                        srv = pg.get("server", "")
-                        lines.append(f"  {t} | {ip} | {srv}")
+                        lines.append(f"  {pg.get('url', '')} | {pg.get('ip', '')} | {pg.get('server', '')}")
                     return "\n".join(lines)
     except: pass
     return ""
@@ -396,23 +397,25 @@ async def wayback(session, domain):
             if r.status == 200:
                 data = await r.json()
                 if len(data) > 1:
-                    lines = ["📚 Wayback (архив):"]
-                    for row in data[1:15]:
-                        lines.append(f"  {row[2]} [{row[1]}]")
+                    lines = ["📚 Wayback:"]
+                    for row in data[1:15]: lines.append(f"  {row[2]} [{row[1]}]")
                     return "\n".join(lines)
     except: pass
     return ""
 
 async def otx(session, ip_or_domain):
     try:
-        async with session.get(f"https://otx.alienvault.com/api/v1/indicators/{'IPv4' if re.match(r'^\\d+\\.\\d+\\.\\d+\\.\\d+$', ip_or_domain) else 'domain'}/{ip_or_domain}/general", timeout=15) as r:
+        is_ip = RE_IP.match(ip_or_domain) is not None
+        ioc_type = "IPv4" if is_ip else "domain"
+        url = "https://otx.alienvault.com/api/v1/indicators/" + ioc_type + "/" + ip_or_domain + "/general"
+        async with session.get(url, timeout=15) as r:
             if r.status == 200:
                 d = await r.json()
                 pulses = d.get("pulse_info", {}).get("pulses", [])
                 if pulses:
-                    lines = [f"🛰 AlienVault OTX ({len(pulses)} пульсов):"]
+                    lines = ["🛰 AlienVault OTX (" + str(len(pulses)) + " пульсов):"]
                     for p in pulses[:10]:
-                        lines.append(f"  - {p.get('name', '?')} [{p.get('tags', [])[:3]}]")
+                        lines.append("  - " + str(p.get("name", "?")) + " " + str(p.get("tags", [])[:3]))
                     return "\n".join(lines)
     except: pass
     return ""
@@ -425,10 +428,8 @@ async def threatcrowd(session, domain):
                 subs = d.get("subdomains", [])
                 res = d.get("resolutions", [])
                 lines = ["🕸 ThreatCrowd:"]
-                if subs:
-                    lines.append(f"  Поддомены: {', '.join(subs[:10])}")
-                if res:
-                    lines.append(f"  Резолвы: {', '.join([x.get('ip_address', '') for x in res[:5]])}")
+                if subs: lines.append("  Поддомены: " + ", ".join(subs[:10]))
+                if res: lines.append("  Резолвы: " + ", ".join([x.get('ip_address', '') for x in res[:5]]))
                 if len(lines) > 1: return "\n".join(lines)
     except: pass
     return ""
@@ -441,27 +442,18 @@ async def bgpview(session, ip):
                 data = d.get("data", {})
                 prefixes = data.get("prefixes", [])
                 rir = data.get("rir_allocation", {})
-                lines = [f"🌐 BGPView {ip}:"]
-                if rir:
-                    lines.append(f"  RIR: {rir.get('rir_name', '?')} | {rir.get('country_code', '?')}")
+                lines = ["🌐 BGPView " + ip + ":"]
+                if rir: lines.append("  RIR: " + str(rir.get('rir_name', '?')) + " | " + str(rir.get('country_code', '?')))
                 for p in prefixes[:5]:
-                    lines.append(f"  {p.get('prefix')} ASN{p.get('asn', {}).get('asn')} {p.get('asn', {}).get('name', '')}")
+                    asn = p.get('asn', {})
+                    lines.append("  " + str(p.get('prefix')) + " ASN" + str(asn.get('asn')) + " " + str(asn.get('name', '')))
                 return "\n".join(lines)
     except: pass
     return ""
 
-async def robtex(session, domain):
-    try:
-        async with session.get(f"https://freeapi.robtex.com/ipquery/{domain}", timeout=15) as r:
-            if r.status == 200:
-                d = await r.json()
-                return f"🔎 Robtex: ASN {d.get('as')} | {d.get('asname', '?')} | {d.get('country', '?')}"
-    except: pass
-    return ""
-
 async def full_recon(session, target):
-    is_ip = bool(re.match(r'^\d{1,3}(\.\d{1,3}){3}$', target))
-    is_domain = bool(re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', target))
+    is_ip = RE_IP.match(target) is not None
+    is_domain = RE_DOMAIN.match(target) is not None
     parts = []
     if is_domain:
         parts.append(await hacker_target(session, target, "hostsearch"))
@@ -476,91 +468,92 @@ async def full_recon(session, target):
         parts.append(await otx(session, target))
         parts.append(await urlscan_io(session, target))
         parts.append(await shodan_ip(session, target))
-    return "\n\n".join([p for p in parts if p])
+    return "\n\n".join([p for p in parts if p]) or "Ничего."
 
 async def get_ip_geo_multi(session, ip):
-    out = [f"🌐 IP: {ip}"]
+    out = ["🌐 IP: " + ip]
     try:
         async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,org,as,query,lat,lon", timeout=6) as r:
             d = await r.json()
             if d.get("status") == "success":
-                out.append(f"IP-API: {d.get('country')}/{d.get('regionName')}/{d.get('city')}")
-                out.append(f"  ISP: {d.get('isp')} | Org: {d.get('org')}")
-                out.append(f"  AS: {d.get('as')}")
+                out.append("IP-API: " + str(d.get('country')) + "/" + str(d.get('regionName')) + "/" + str(d.get('city')))
+                out.append("  ISP: " + str(d.get('isp')) + " | Org: " + str(d.get('org')))
+                out.append("  AS: " + str(d.get('as')))
     except: pass
     try:
         async with session.get(f"https://ipinfo.io/{ip}/json", timeout=6) as r:
             if r.status == 200:
                 d = await r.json()
-                out.append(f"ipinfo: {d.get('country')}/{d.get('region')}/{d.get('city')} | {d.get('org')}")
+                out.append("ipinfo: " + str(d.get('country')) + "/" + str(d.get('region')) + "/" + str(d.get('city')) + " | " + str(d.get('org')))
     except: pass
     try:
         async with session.get(f"https://ipwho.is/{ip}", timeout=6) as r:
             if r.status == 200:
                 d = await r.json()
                 if d.get("success"):
-                    out.append(f"ipwho: {d.get('country')}/{d.get('city')} | {d.get('connection', {}).get('isp', '?')}")
+                    conn = d.get("connection", {})
+                    out.append("ipwho: " + str(d.get('country')) + "/" + str(d.get('city')) + " | " + str(conn.get('isp', '?')))
     except: pass
     return "\n".join(out)
 
 async def whois_multi(session, domain):
-    out = [f"🌍 Домен: {domain}"]
+    out = ["🌍 Домен: " + domain]
     try:
         import whois
         w = whois.whois(domain)
         if w:
             dn = w.domain_name
             if isinstance(dn, list): dn = dn[0] if dn else None
-            out.append(f"Рег: {w.registrar}")
-            out.append(f"Создан: {w.creation_date}")
-            out.append(f"Истекает: {w.expiration_date}")
+            out.append("Рег: " + str(w.registrar))
+            out.append("Создан: " + str(w.creation_date))
+            out.append("Истекает: " + str(w.expiration_date))
     except: pass
     try:
         async with session.get(f"https://rdap.org/domain/{domain}", timeout=10) as r:
             if r.status == 200:
                 d = await r.json()
-                out.append(f"RDAP статус: {', '.join(d.get('status', []))}")
+                out.append("RDAP статус: " + ", ".join(d.get('status', [])))
     except: pass
     try:
         import dns.resolver
         for t in ['A', 'AAAA', 'MX', 'TXT', 'NS']:
             try:
                 ans = dns.resolver.resolve(domain, t)
-                out.append(f"{t}: " + ", ".join([str(x) for x in ans][:5]))
+                out.append(t + ": " + ", ".join([str(x) for x in ans][:5]))
             except: pass
     except: pass
     return "\n".join(out)
 
 async def email_rep(session, email):
-    out = [f"📧 Email: {email}"]
+    out = ["📧 Email: " + email]
     try:
         async with session.get(f"https://emailrep.io/{quote(email)}", headers={"User-Agent": "OSINT-Bot"}, timeout=10) as r:
             if r.status == 200:
                 d = await r.json()
-                out.append(f"Репутация: {d.get('reputation')}")
-                out.append(f"Подозрительный: {d.get('suspicious')}")
-                out.append(f"Утечки: {d.get('details', {}).get('breaches')}")
+                out.append("Репутация: " + str(d.get('reputation')))
+                out.append("Подозрительный: " + str(d.get('suspicious')))
+                out.append("Утечки: " + str(d.get('details', {}).get('breaches')))
     except: pass
     try:
         async with session.get(f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote(email)}?truncateResponse=false", headers={"User-Agent": "OSINT-Bot"}, timeout=10) as r:
             if r.status == 200:
                 data = await r.json()
                 out.append("HIBP:")
-                for b in data[:15]: out.append(f"  - {b['Name']} ({b.get('BreachDate', '?')})")
+                for b in data[:15]: out.append("  - " + str(b['Name']) + " (" + str(b.get('BreachDate', '?')) + ")")
             elif r.status == 404: out.append("HIBP: не найден")
     except: pass
     return "\n".join(out)
 
 async def phone_info(session, phone):
     clean = re.sub(r'\D', '', phone)
-    out = [f"📱 Телефон: {phone}"]
+    out = ["📱 Телефон: " + phone]
     try:
         async with session.get(f"https://api.numlookupapi.com/v1/validate/{clean}?apikey=demo", timeout=10) as r:
             if r.status == 200:
                 d = await r.json()
-                out.append(f"Валидный: {d.get('valid')}")
-                out.append(f"Страна: {d.get('country_name')}")
-                out.append(f"Оператор: {d.get('carrier')}")
+                out.append("Валидный: " + str(d.get('valid')))
+                out.append("Страна: " + str(d.get('country_name')))
+                out.append("Оператор: " + str(d.get('carrier')))
     except: pass
     return "\n".join(out)
 
@@ -633,15 +626,15 @@ async def shodan_ip(session, ip):
         async with session.get(f"https://internetdb.shodan.io/{ip}", timeout=10) as r:
             if r.status == 200:
                 d = await r.json()
-                return f"🛡 Shodan {ip}\nПорты: {', '.join(map(str, d.get('ports', []))) or 'нет'}\nCPE: {', '.join(d.get('cpes', [])) or 'нет'}\nУязвимости: {', '.join(d.get('vulns', [])) or 'нет'}"
+                return "🛡 Shodan " + ip + "\nПорты: " + (", ".join(map(str, d.get('ports', []))) or 'нет') + "\nCPE: " + (", ".join(d.get('cpes', [])) or 'нет') + "\nУязвимости: " + (", ".join(d.get('vulns', [])) or 'нет')
     except: pass
     return ""
 
 async def transform_chain(session, query):
     found = await check_username(session, query)
     if not found: return "Связей не найдено."
-    text = f"🔗 {query} — {len(found)} площадок:\n"
-    for name, url in found[:12]: text += f"- {name}: {url}\n"
+    text = "🔗 " + query + " — " + str(len(found)) + " площадок:\n"
+    for name, url in found[:12]: text += "- " + name + ": " + url + "\n"
     return text
 
 async def search_documents(session, query, dtype):
@@ -655,26 +648,22 @@ async def generate_pdf_report(session, target, path):
     sections.append(("Дата", datetime.now().strftime('%Y-%m-%d %H:%M')))
     socials = await check_username(session, target)
     if socials:
-        sections.append((f"Соцсети ({len(socials)})", "\n".join([f"{n}: {u}" for n, u in socials])))
+        sections.append(("Соцсети (" + str(len(socials)) + ")", "\n".join([n + ": " + u for n, u in socials])))
     recon = await full_recon(session, target)
     if recon: sections.append(("Recon", recon))
     search_res = await search_all(session, target, limit=30)
     sections.append(("Поиск", search_res))
-    if re.match(r'^\d{1,3}(\.\d{1,3}){3}$', target):
-        sections.append(("IP", await get_ip_geo_multi(session, target)))
-    if "@" in target and "." in target:
-        sections.append(("Email", await email_rep(session, target)))
-    if re.match(r'^\+?\d{10,15}$', target):
-        sections.append(("Телефон", await phone_info(session, target)))
-    if re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', target):
-        sections.append(("WHOIS", await whois_multi(session, target)))
+    if RE_IP.match(target): sections.append(("IP", await get_ip_geo_multi(session, target)))
+    if "@" in target and "." in target: sections.append(("Email", await email_rep(session, target)))
+    if RE_PHONE.match(target): sections.append(("Телефон", await phone_info(session, target)))
+    if RE_DOMAIN.match(target): sections.append(("WHOIS", await whois_multi(session, target)))
     try:
         c = canvas.Canvas(path, pagesize=A4)
         c.setFont(PDF_FONT, 16); c.drawString(50, 810, "OSINT Report")
         y = 780
         for title, body in sections:
             if y < 80: c.showPage(); y = 800
-            c.setFont(PDF_FONT, 12); c.drawString(50, y, f"=== {title} ==="); y -= 18
+            c.setFont(PDF_FONT, 12); c.drawString(50, y, "=== " + title + " ==="); y -= 18
             c.setFont(PDF_FONT, 9)
             for line in body.split("\n"):
                 if y < 60: c.showPage(); c.setFont(PDF_FONT, 9); y = 800
@@ -704,9 +693,9 @@ async def bin_check(session, card_num):
         async with session.get(f"https://lookup.binlist.net/{bin_num}", headers={"Accept-Version": "3"}, timeout=10) as r:
             if r.status == 200:
                 d = await r.json()
-                return f"💳 {bin_num}\nБанк: {d.get('bank', {}).get('name', '?')}\nСтрана: {d.get('country', {}).get('name', '?')}\nТип: {d.get('scheme', brand)} ({d.get('type', '?')})\nLuhn: {'✅' if valid else '❌'}"
+                return "💳 " + bin_num + "\nБанк: " + str(d.get('bank', {}).get('name', '?')) + "\nСтрана: " + str(d.get('country', {}).get('name', '?')) + "\nТип: " + str(d.get('scheme', brand)) + " (" + str(d.get('type', '?')) + ")\nLuhn: " + ('✅' if valid else '❌')
     except: pass
-    return f"💳 {bin_num}\nБренд: {brand}\nLuhn: {'✅' if valid else '❌'}"
+    return "💳 " + bin_num + "\nБренд: " + brand + "\nLuhn: " + ('✅' if valid else '❌')
 
 def analyze_text(text):
     res = []
@@ -715,10 +704,10 @@ def analyze_text(text):
     urls = re.findall(r'https?://[^\s]+', text)
     tg = re.findall(r'@[a-zA-Z0-9_]{4,32}', text)
     ips = re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', text)
-    if phones: res.append(f"📱 {', '.join(set(phones))}")
-    if emails: res.append(f"📧 {', '.join(set(emails))}")
-    if tg: res.append(f"✈️ {', '.join(set(tg))}")
-    if ips: res.append(f"🌐 {', '.join(set(ips))}")
+    if phones: res.append("📱 " + ", ".join(set(phones)))
+    if emails: res.append("📧 " + ", ".join(set(emails)))
+    if tg: res.append("✈️ " + ", ".join(set(tg)))
+    if ips: res.append("🌐 " + ", ".join(set(ips)))
     if urls: res.append("🔗\n" + "\n".join(set(urls)))
     return "\n\n".join(res) if res else "Ничего."
 
@@ -745,15 +734,15 @@ async def process_photo(session, chat_id, file_id):
                     lat, lon = dec(g["GPSLatitude"]), dec(g["GPSLongitude"])
                     if g.get("GPSLatitudeRef") == "S": lat = -lat
                     if g.get("GPSLongitudeRef") == "W": lon = -lon
-                    res += f"📍 {lat},{lon}\n"
+                    res += "📍 " + str(lat) + "," + str(lon) + "\n"
             except: pass
         if OCR_OK and PIL_OK:
             try:
                 txt = pytesseract.image_to_string(Image.open(tmp), lang="rus+eng").strip()
-                if txt: res += f"📝 {txt[:500]}"
+                if txt: res += "📝 " + txt[:500]
             except: pass
         await send(session, chat_id, res or "Ничего.")
-    except Exception as e: await send(session, chat_id, f"Ошибка: {e}")
+    except Exception as e: await send(session, chat_id, "Ошибка: " + str(e))
     finally:
         if tmp and os.path.exists(tmp): os.remove(tmp)
 
@@ -781,7 +770,7 @@ async def monitor_task(session):
             for uid, kw in rows:
                 res = await search_all(session, f"site:t.me {kw}", limit=10)
                 if "Ничего не найдено." not in res:
-                    await send(session, uid, f"📡 '{kw}':\n{res[:1000]}")
+                    await send(session, uid, "📡 '" + kw + "':\n" + res[:1000])
                     try:
                         conn = sqlite3.connect(DB_FILE); c = conn.cursor()
                         c.execute("DELETE FROM monitors WHERE user_id=? AND keyword=?", (uid, kw))
@@ -824,7 +813,7 @@ async def process_message(session, msg):
                 for u in users:
                     try: await session.post(f"{API}/sendMessage", json={"chat_id": u, "text": b}, timeout=5); cnt += 1
                     except: pass
-                await send(session, chat_id, f"✅ {cnt}/{len(users)}"); return
+                await send(session, chat_id, "✅ " + str(cnt) + "/" + str(len(users))); return
             if text.startswith("/ban "):
                 try: set_ban(int(text.split()[1]), True); await send(session, chat_id, "✅")
                 except: pass
@@ -868,21 +857,21 @@ async def process_message(session, msg):
             if state == "user":
                 await send(session, chat_id, "🔎...")
                 f = await check_username(session, text)
-                await send(session, chat_id, f"👤 {text}\n\n" + ("\n".join([f"✅ {n}: {u}" for n, u in f]) if f else "Ничего."))
+                await send(session, chat_id, "👤 " + text + "\n\n" + ("\n".join(["✅ " + n + ": " + u for n, u in f]) if f else "Ничего."))
             elif state == "phone":
                 await send(session, chat_id, "🔍...")
                 clean = re.sub(r'\D', '', text)
                 ph_info = await phone_info(session, text)
                 phone_res = await search_all(session, '"' + clean + '"', ['vk.com', 'ok.ru', 'avito.ru'])
-                await send(session, chat_id, f"📱 {text}\n\n{ph_info}\n\n{phone_res}")
+                await send(session, chat_id, "📱 " + text + "\n\n" + ph_info + "\n\n" + phone_res)
             elif state == "search":
                 await send(session, chat_id, "🔍...")
                 search_res = await search_all(session, text)
-                await send(session, chat_id, f"🔗 {text}\n\n{search_res}")
+                await send(session, chat_id, "🔗 " + text + "\n\n" + search_res)
             elif state == "ip":
                 await send(session, chat_id, "🌐...")
                 await send(session, chat_id, await get_ip_geo_multi(session, text))
-            elif state == "check": await send(session, chat_id, f"🕵️ {analyze_text(text)}")
+            elif state == "check": await send(session, chat_id, "🕵️ " + analyze_text(text))
             elif state == "leak":
                 await send(session, chat_id, "📧...")
                 await send(session, chat_id, await email_rep(session, text))
@@ -895,7 +884,7 @@ async def process_message(session, msg):
                 await send(session, chat_id, "🔗...")
                 await send(session, chat_id, await transform_chain(session, text))
             elif state == "recon":
-                await send(session, chat_id, "🕸 Полный recon...")
+                await send(session, chat_id, "🕸 Recon...")
                 await send(session, chat_id, await full_recon(session, text))
             elif state == "pdf":
                 await send(session, chat_id, "📄...")
@@ -909,17 +898,17 @@ async def process_message(session, msg):
                     q = text.strip('"\'')
                     rows = search_tg_cache(q)
                     if rows:
-                        msg = f"📡 Кэш ({len(rows)}):\n\n"
-                        for ch, pid, dt, txt, url in rows[:15]: msg += f"@{ch} [{dt[:10]}]\n{txt[:200]}\n{url}\n\n"
+                        msg = "📡 Кэш (" + str(len(rows)) + "):\n\n"
+                        for ch, pid, dt, txt, url in rows[:15]: msg += "@" + ch + " [" + dt[:10] + "]\n" + txt[:200] + "\n" + url + "\n\n"
                         await send(session, chat_id, msg)
                     else: await send(session, chat_id, "Пусто.")
                 else:
-                    await send(session, chat_id, f"📡 Тяну @{text}...")
+                    await send(session, chat_id, "📡 @" + text + "...")
                     posts = await fetch_tg_channel(session, text, limit=100)
                     n = save_tg_posts(posts)
                     if n:
-                        msg = f"✅ {n} постов\n\nПоследние 5:\n\n"
-                        for p in posts[:5]: msg += f"[{p['date'][:10]}] {p['text'][:200]}\n{p['url']}\n\n"
+                        msg = "✅ " + str(n) + " постов\n\nПоследние 5:\n\n"
+                        for p in posts[:5]: msg += "[" + p['date'][:10] + "] " + p['text'][:200] + "\n" + p['url'] + "\n\n"
                         await send(session, chat_id, msg)
                     else: await send(session, chat_id, "❌")
             elif state == "json":
@@ -930,7 +919,7 @@ async def process_message(session, msg):
                 await send_document(session, chat_id, fn); os.remove(fn)
             elif state.startswith("doc_"):
                 dtype = state.replace("doc_", "")
-                await send(session, chat_id, f"📝 {text}\n\n{await search_documents(session, text, dtype)}")
+                await send(session, chat_id, "📝 " + text + "\n\n" + await search_documents(session, text, dtype))
             return
 
         if not text.startswith("/"): return
@@ -940,17 +929,17 @@ async def process_message(session, msg):
         if cmd == "/user" and arg:
             await send(session, chat_id, "🔎...")
             f = await check_username(session, arg)
-            await send(session, chat_id, f"👤 {arg}\n\n" + ("\n".join([f"✅ {n}: {u}" for n, u in f]) if f else "Ничего."))
+            await send(session, chat_id, "👤 " + arg + "\n\n" + ("\n".join(["✅ " + n + ": " + u for n, u in f]) if f else "Ничего."))
         elif cmd == "/ip" and arg: await send(session, chat_id, await get_ip_geo_multi(session, arg))
-        elif cmd == "/check" and arg: await send(session, chat_id, f"🕵️ {analyze_text(arg)}")
+        elif cmd == "/check" and arg: await send(session, chat_id, "🕵️ " + analyze_text(arg))
         elif cmd == "/search" and arg:
             search_res = await search_all(session, arg)
-            await send(session, chat_id, f"🔗 {arg}\n\n{search_res}")
+            await send(session, chat_id, "🔗 " + arg + "\n\n" + search_res)
         elif cmd == "/phone" and arg:
             clean = re.sub(r'\D', '', arg)
             ph_info = await phone_info(session, arg)
             phone_res = await search_all(session, '"' + clean + '"', ['vk.com', 'ok.ru', 'avito.ru'])
-            await send(session, chat_id, f"📱 {arg}\n\n{ph_info}\n\n{phone_res}")
+            await send(session, chat_id, "📱 " + arg + "\n\n" + ph_info + "\n\n" + phone_res)
         elif cmd == "/leak" and arg: await send(session, chat_id, await email_rep(session, arg))
         elif cmd == "/whois" and arg: await send(session, chat_id, await whois_multi(session, arg))
         elif cmd == "/bin" and arg: await send(session, chat_id, await bin_check(session, arg))
@@ -967,15 +956,15 @@ async def process_message(session, msg):
             if arg.startswith('"'):
                 rows = search_tg_cache(arg.strip('"'))
                 if rows:
-                    msg = f"📡 {len(rows)}:\n\n"
-                    for ch, pid, dt, txt, url in rows[:15]: msg += f"@{ch} [{dt[:10]}]\n{txt[:200]}\n{url}\n\n"
+                    msg = "📡 " + str(len(rows)) + ":\n\n"
+                    for ch, pid, dt, txt, url in rows[:15]: msg += "@" + ch + " [" + dt[:10] + "]\n" + txt[:200] + "\n" + url + "\n\n"
                     await send(session, chat_id, msg)
                 else: await send(session, chat_id, "Пусто.")
             else:
                 posts = await fetch_tg_channel(session, arg, limit=100)
                 n = save_tg_posts(posts)
-                await send(session, chat_id, f"✅ {n} постов" if n else "❌")
-        elif cmd == "/doc" and arg: await send(session, chat_id, f"📝 {arg}\n\n{await search_documents(session, arg, 'general')}")
+                await send(session, chat_id, ("✅ " + str(n) + " постов") if n else "❌")
+        elif cmd == "/doc" and arg: await send(session, chat_id, "📝 " + arg + "\n\n" + await search_documents(session, arg, 'general'))
         elif cmd == "/transform" and arg:
             await send(session, chat_id, "🔗...")
             await send(session, chat_id, await transform_chain(session, arg))
@@ -984,7 +973,7 @@ async def process_message(session, msg):
                 conn = sqlite3.connect(DB_FILE); c = conn.cursor()
                 c.execute("INSERT INTO monitors (user_id, keyword) VALUES (?, ?)", (user_id, arg))
                 conn.commit(); conn.close()
-                await send(session, chat_id, f"📡 '{arg}' включен.")
+                await send(session, chat_id, "📡 '" + arg + "' включен.")
             except: await send(session, chat_id, "❌")
         elif cmd == "/json" and arg:
             f = await check_username(session, arg)
