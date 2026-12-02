@@ -7,6 +7,7 @@ ADMIN_ID = 5976578763
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
 DB_FILE = "osint_bot.db"
+LOCAL_DB_DIR = "db"
 
 try:
     from PIL import Image
@@ -47,6 +48,7 @@ socket.setdefaulttimeout(15)
 RE_IP = re.compile(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$')
 RE_DOMAIN = re.compile(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
 RE_PHONE = re.compile(r'^\+?\d{10,15}$')
+RE_EMAIL = re.compile(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
 
 SHERLOCK_SITES = {
     "GitHub": "https://github.com/{}", "VK": "https://vk.com/{}", "Instagram": "https://www.instagram.com/{}/",
@@ -119,7 +121,263 @@ def init_db():
         channel TEXT, post_id INTEGER, date TEXT, text TEXT, url TEXT,
         PRIMARY KEY(channel, post_id)
     )''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_tg_text ON tg_cache(text)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_tg_channel ON tg_cache(channel)')
+    c.execute('''CREATE TABLE IF NOT EXISTS local_db (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT, value TEXT, raw TEXT
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_local_value ON local_db(value)')
+    c.execute('''CREATE TABLE IF NOT EXISTS leaks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT, phone TEXT, username TEXT, password TEXT,
+        source TEXT, extra TEXT, added REAL
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_leaks_email ON leaks(email)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_leaks_phone ON leaks(phone)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_leaks_user ON leaks(username)')
+    c.execute('''CREATE TABLE IF NOT EXISTS usernames_seen (
+        username TEXT, platform TEXT, url TEXT, found REAL,
+        PRIMARY KEY(username, platform)
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_us_user ON usernames_seen(username)')
+    c.execute('''CREATE TABLE IF NOT EXISTS entities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_a TEXT, entity_b TEXT, relation TEXT, source TEXT,
+        confidence REAL, added REAL,
+        UNIQUE(entity_a, entity_b, relation)
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_ent_a ON entities(entity_a)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_ent_b ON entities(entity_b)')
+    c.execute('''CREATE TABLE IF NOT EXISTS domains (
+        domain TEXT PRIMARY KEY, whois TEXT, dns TEXT, updated REAL
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS ips (
+        ip TEXT PRIMARY KEY, geo TEXT, updated REAL
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS phones (
+        phone TEXT PRIMARY KEY, info TEXT, updated REAL
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS emails (
+        email TEXT PRIMARY KEY, info TEXT, updated REAL
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS import_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, rows INTEGER, ts REAL
+    )''')
     conn.commit(); conn.close()
+
+def load_local_db():
+    import glob
+    conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM local_db")
+    if c.fetchone()[0] > 0:
+        conn.close(); return
+    total = 0
+    for path in glob.glob(os.path.join(LOCAL_DB_DIR, "*.txt")):
+        source = os.path.basename(path).replace(".txt", "")
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                batch = []
+                for line in f:
+                    line = line.strip()
+                    if not line: continue
+                    val = line.split(":")[0].split("|")[0].strip().lower()
+                    if not val: continue
+                    batch.append((source, val, line[:500]))
+                    if len(batch) >= 5000:
+                        c.executemany("INSERT INTO local_db (source, value, raw) VALUES (?, ?, ?)", batch)
+                        total += len(batch); batch = []
+                if batch:
+                    c.executemany("INSERT INTO local_db (source, value, raw) VALUES (?, ?, ?)", batch)
+                    total += len(batch)
+        except Exception as e:
+            print(f"[local_db] {path}: {e}")
+    conn.commit(); conn.close()
+    print(f"[local_db] загружено {total} записей")
+
+def search_local(query, limit=10):
+    q = query.strip().lower()
+    if not q or len(q) < 3: return []
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("SELECT source, raw FROM local_db WHERE value LIKE ? LIMIT ?", (f"%{q}%", limit))
+        rows = c.fetchall(); conn.close()
+        return rows
+    except: return []
+
+def get_db_stats():
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        out = ["🗄 Локальная БД:"]
+        for table in ["local_db", "leaks", "usernames_seen", "entities", "tg_cache", "domains", "ips", "phones", "emails", "cache", "monitors", "users"]:
+            try:
+                c.execute(f"SELECT COUNT(*) FROM {table}")
+                out.append(f"  {table}: {c.fetchone()[0]}")
+            except: out.append(f"  {table}: -")
+        conn.close()
+        return "\n".join(out)
+    except Exception as e: return f"Ошибка: {e}"
+
+def db_search_all(query):
+    q = query.strip().lower()
+    if not q: return "Пустой запрос."
+    conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+    out = [f"🗄 Поиск по БД: '{query}'"]
+    try:
+        c.execute("SELECT source, raw FROM local_db WHERE value LIKE ? LIMIT 15", (f"%{q}%",))
+        rows = c.fetchall()
+        if rows:
+            out.append(f"\n📂 local_db ({len(rows)}):")
+            for src, raw in rows: out.append(f"  [{src}] {raw[:200]}")
+    except: pass
+    try:
+        c.execute("SELECT email, phone, username, password, source FROM leaks WHERE email LIKE ? OR phone LIKE ? OR username LIKE ? LIMIT 15",
+                  (f"%{q}%", f"%{q}%", f"%{q}%"))
+        rows = c.fetchall()
+        if rows:
+            out.append(f"\n📂 leaks ({len(rows)}):")
+            for em, ph, us, pw, src in rows:
+                out.append(f"  {em or '-'} | {ph or '-'} | {us or '-'} | {pw or '-'} | {src or '-'}")
+    except: pass
+    try:
+        c.execute("SELECT platform, url FROM usernames_seen WHERE username = ? LIMIT 10", (q,))
+        rows = c.fetchall()
+        if rows:
+            out.append(f"\n👤 usernames_seen ({len(rows)}):")
+            for plat, url in rows: out.append(f"  {plat}: {url}")
+    except: pass
+    try:
+        c.execute("SELECT entity_b, relation, source FROM entities WHERE entity_a LIKE ? LIMIT 10", (f"%{q}%",))
+        rows = c.fetchall()
+        if rows:
+            out.append(f"\n🔗 Связи от '{query}':")
+            for b, rel, src in rows: out.append(f"  → {b} ({rel}) [{src}]")
+    except: pass
+    try:
+        c.execute("SELECT channel, url, text FROM tg_cache WHERE text LIKE ? LIMIT 10", (f"%{q}%",))
+        rows = c.fetchall()
+        if rows:
+            out.append(f"\n📡 TG посты ({len(rows)}):")
+            for ch, url, txt in rows: out.append(f"  @{ch}: {txt[:100]}\n  {url}")
+    except: pass
+    try:
+        c.execute("SELECT whois FROM domains WHERE domain = ?", (q,))
+        row = c.fetchone()
+        if row: out.append(f"\n🌍 WHOIS:\n  {row[0][:500]}")
+    except: pass
+    try:
+        c.execute("SELECT geo FROM ips WHERE ip = ?", (q,))
+        row = c.fetchone()
+        if row: out.append(f"\n🌐 IP:\n  {row[0][:500]}")
+    except: pass
+    try:
+        c.execute("SELECT info FROM phones WHERE phone = ?", (q,))
+        row = c.fetchone()
+        if row: out.append(f"\n📱 Телефон:\n  {row[0][:500]}")
+    except: pass
+    try:
+        c.execute("SELECT info FROM emails WHERE email = ?", (q,))
+        row = c.fetchone()
+        if row: out.append(f"\n📧 Email:\n  {row[0][:500]}")
+    except: pass
+    conn.close()
+    return "\n".join(out) if len(out) > 1 else "В локальной БД ничего не найдено."
+
+def db_save_domain(domain, whois_text, dns_text):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO domains (domain, whois, dns, updated) VALUES (?, ?, ?, ?)",
+                  (domain, whois_text, dns_text, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_save_ip(ip, geo):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO ips (ip, geo, updated) VALUES (?, ?, ?)", (ip, geo, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_save_phone(phone, info):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO phones (phone, info, updated) VALUES (?, ?, ?)", (phone, info, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_save_email(email, info):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO emails (email, info, updated) VALUES (?, ?, ?)", (email, info, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_save_username(username, platform, url):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO usernames_seen (username, platform, url, found) VALUES (?, ?, ?, ?)",
+                  (username, platform, url, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_save_entity(a, b, relation, source, confidence=1.0):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute("INSERT OR REPLACE INTO entities (entity_a, entity_b, relation, source, confidence, added) VALUES (?, ?, ?, ?, ?, ?)",
+                  (a, b, relation, source, confidence, time.time()))
+        conn.commit(); conn.close()
+    except: pass
+
+def db_import_leaks_file(path):
+    if not os.path.exists(path): return 0
+    conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+    n = 0; now = time.time()
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line: continue
+            email = phone = user = pw = ""
+            if ":" in line: left, pw = line.split(":", 1)
+            else: left = line
+            if "@" in left: email = left
+            elif RE_PHONE.match(left): phone = left
+            else: user = left
+            try:
+                c.execute("INSERT INTO leaks (email, phone, username, password, source, extra, added) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          (email, phone, user, pw, "import", "", now))
+                n += 1
+            except: pass
+    c.execute("INSERT INTO import_log (filename, rows, ts) VALUES (?, ?, ?)", (path, n, now))
+    conn.commit(); conn.close()
+    return n
+
+def db_import_usernames_file(path):
+    if not os.path.exists(path): return 0
+    conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+    n = 0; now = time.time()
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip().lstrip("@")
+            if not line: continue
+            u = line.split()[0]
+            try:
+                c.execute("INSERT OR REPLACE INTO usernames_seen (username, platform, url, found) VALUES (?, ?, ?, ?)",
+                          (u.lower(), "telegram", f"https://t.me/{u}", now))
+                n += 1
+            except: pass
+    c.execute("INSERT INTO import_log (filename, rows, ts) VALUES (?, ?, ?)", (path, n, now))
+    conn.commit(); conn.close()
+    return n
+
+def db_export_table(table):
+    try:
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor()
+        c.execute(f"SELECT * FROM {table}")
+        cols = [d[0] for d in c.description]
+        rows = c.fetchall(); conn.close()
+        data = [dict(zip(cols, r)) for r in rows]
+        return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+    except Exception as e: return f"Ошибка: {e}"
 
 def update_last_seen(user_id, username):
     try:
@@ -151,9 +409,8 @@ def get_stats():
         c.execute("SELECT COUNT(*) FROM users"); total = c.fetchone()[0]
         c.execute("SELECT COUNT(*) FROM users WHERE last_seen > ?", (now - 300,)); online = c.fetchone()[0]
         c.execute("SELECT COUNT(*) FROM users WHERE joined > ?", (now - 86400,)); today = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM tg_cache"); tg = c.fetchone()[0]
         conn.close()
-        return f"📊 Юзеров: {total} | онлайн: {online} | новых: {today}\n📡 Постов в кэше: {tg}"
+        return f"📊 Юзеров: {total} | онлайн: {online} | новых: {today}"
     except Exception as e: return f"Ошибка: {e}"
 
 def get_all_users():
@@ -348,6 +605,9 @@ async def search_all(session, q, sites=None, limit=60):
             lines.append(f"▸ {host}")
             for u in urls[:3]: lines.append(f"  {u}")
         res = "\n".join(lines)
+    hits = search_local(q, limit=5)
+    if hits:
+        res += "\n📂 Локальная база:\n" + "\n".join([f"  [{s}] {r[:150]}" for s, r in hits])
     set_cache(cache_key, res)
     return res
 
@@ -452,9 +712,12 @@ async def bgpview(session, ip):
     return ""
 
 async def full_recon(session, target):
+    parts = []
+    hits = search_local(target, limit=10)
+    if hits:
+        parts.append("📂 Локальная база:\n" + "\n".join([f"  [{s}] {r[:200]}" for s, r in hits]))
     is_ip = RE_IP.match(target) is not None
     is_domain = RE_DOMAIN.match(target) is not None
-    parts = []
     if is_domain:
         parts.append(await hacker_target(session, target, "hostsearch"))
         parts.append(await crt_sh(session, target))
@@ -494,6 +757,7 @@ async def get_ip_geo_multi(session, ip):
                     conn = d.get("connection", {})
                     out.append("ipwho: " + str(d.get('country')) + "/" + str(d.get('city')) + " | " + str(conn.get('isp', '?')))
     except: pass
+    db_save_ip(ip, "\n".join(out))
     return "\n".join(out)
 
 async def whois_multi(session, domain):
@@ -522,6 +786,7 @@ async def whois_multi(session, domain):
                 out.append(t + ": " + ", ".join([str(x) for x in ans][:5]))
             except: pass
     except: pass
+    db_save_domain(domain, "\n".join(out), "")
     return "\n".join(out)
 
 async def email_rep(session, email):
@@ -542,6 +807,11 @@ async def email_rep(session, email):
                 for b in data[:15]: out.append("  - " + str(b['Name']) + " (" + str(b.get('BreachDate', '?')) + ")")
             elif r.status == 404: out.append("HIBP: не найден")
     except: pass
+    db_save_email(email, "\n".join(out))
+    hits = search_local(email)
+    if hits:
+        out.append(f"📂 Локальная база ({len(hits)}):")
+        for src, raw in hits: out.append(f"  [{src}] {raw[:200]}")
     return "\n".join(out)
 
 async def phone_info(session, phone):
@@ -555,6 +825,11 @@ async def phone_info(session, phone):
                 out.append("Страна: " + str(d.get('country_name')))
                 out.append("Оператор: " + str(d.get('carrier')))
     except: pass
+    db_save_phone(phone, "\n".join(out))
+    hits = search_local(clean)
+    if hits:
+        out.append(f"📂 Локальная база ({len(hits)}):")
+        for src, raw in hits: out.append(f"  [{src}] {raw[:200]}")
     return "\n".join(out)
 
 async def fetch_tg_channel(session, channel, limit=50):
@@ -618,6 +893,11 @@ async def check_username(session, username):
         except: pass
     await asyncio.gather(*[check_one(k, v) for k, v in SHERLOCK_SITES.items()])
     found.sort(key=lambda x: x[0])
+    for n, u in found:
+        db_save_username(username.lower(), n, u)
+        db_save_entity(username.lower(), u, "профиль", n, 0.9)
+    for src, raw in search_local(username, limit=5):
+        found.append((f"DB:{src}", raw[:100]))
     set_cache(f"sh5:{username}", json.dumps(found))
     return found
 
@@ -807,6 +1087,22 @@ async def process_message(session, msg):
 
         if user_id == ADMIN_ID:
             if text == "/stats": await send(session, chat_id, get_stats()); return
+            if text == "/dbstats": await send(session, chat_id, get_db_stats()); return
+            if text.startswith("/dbsearch "): await send(session, chat_id, db_search_all(text[10:].strip())); return
+            if text.startswith("/import "):
+                path = text.replace("/import ", "").strip()
+                if path.endswith("usernames.txt"):
+                    n = db_import_usernames_file(path)
+                else:
+                    n = db_import_leaks_file(path)
+                await send(session, chat_id, "✅ Импортировано " + str(n) + " из " + path); return
+            if text.startswith("/export "):
+                table = text.replace("/export ", "").strip()
+                data = db_export_table(table)
+                fn = f"{table}_{chat_id}.json"
+                with open(fn, "w", encoding="utf-8") as fp: fp.write(data)
+                await send_document(session, chat_id, fn); os.remove(fn)
+                return
             if text.startswith("/broadcast "):
                 b = text.replace("/broadcast ", "")
                 users = get_all_users(); cnt = 0
@@ -829,7 +1125,7 @@ async def process_message(session, msg):
 
         if text in ("ℹ️ Помощь", "/start"):
             user_states[chat_id] = None
-            await send(session, chat_id, "OSINT v14\n/user /phone /search /ip /check /leak /whois /bin /doc /transform /shodan /monitor /json /pdf /tg /recon", main_keyboard())
+            await send(session, chat_id, "OSINT v15\n/user /phone /search /ip /check /leak /whois /bin /doc /transform /shodan /monitor /json /pdf /tg /recon\n\nАдмин: /dbstats /dbsearch /import /export", main_keyboard())
             return
 
         if text == "👤 Поиск по нику": user_states[chat_id] = "user"; await send(session, chat_id, "Ник:"); return
@@ -996,6 +1292,7 @@ async def start_web_server():
 
 async def main():
     init_db()
+    load_local_db()
     if not TOKEN: print("BOT_TOKEN не задан"); return
     asyncio.create_task(start_web_server())
     asyncio.create_task(cleanup_task())
