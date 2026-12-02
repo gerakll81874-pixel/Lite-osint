@@ -1,6 +1,8 @@
-aiohttp
-pillow
+aiohttp>=3.9
+Pillow
 pytesseract
+phonenumbers
 reportlab
 python-whois
 dnspython
+graphviz
