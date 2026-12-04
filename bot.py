@@ -1,4 +1,3 @@
-
 import asyncio
 import aiohttp
 import aiosqlite
@@ -9,6 +8,7 @@ import os
 import re
 from urllib.parse import quote
 from datetime import datetime
+from aiohttp import web
 
 import dns.resolver
 import phonenumbers
@@ -532,6 +532,24 @@ async def polling():
             await asyncio.sleep(5)
 
 
+async def handle_ping(request):
+    return web.Response(text="alive")
+
+
+async def start_web_server():
+    try:
+        app = web.Application()
+        app.router.add_get("/", handle_ping)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = int(os.getenv("PORT", "10000"))
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        log.info(f"Web server started on port {port}")
+    except Exception as e:
+        log.error(f"Web server error: {e}")
+
+
 async def main():
     global session
 
@@ -558,6 +576,7 @@ async def main():
             {"drop_pending_updates": False}
         )
 
+        asyncio.create_task(start_web_server())
         log.info("SWILL OSINT started")
 
         try:
