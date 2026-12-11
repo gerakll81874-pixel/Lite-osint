@@ -1,13 +1,14 @@
 import asyncio
 import aiohttp
 import aiosqlite
+import hashlib
 import html
 import ipaddress
 import logging
 import os
 import re
 import json
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 from datetime import datetime
 from aiohttp import web
 
@@ -18,7 +19,6 @@ import whois
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "/var/data/osint.db")
-
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TIMEOUT = 20
 MAX_CONCURRENT = 15
@@ -46,17 +46,11 @@ SHERLOCK_SITES = {
     "DeviantArt": "https://www.deviantart.com/{}", "AboutMe": "https://about.me/{}",
     "Spotify": "https://open.spotify.com/user/{}", "Patreon": "https://www.patreon.com/{}",
     "Quora": "https://www.quora.com/profile/{}", "Vimeo": "https://vimeo.com/{}",
-    "WeHeartIt": "https://weheartit.com/{}", "Etsy": "https://www.etsy.com/people/{}",
-    "Scribd": "https://www.scribd.com/{}", "Slideshare": "https://www.slideshare.net/{}",
-    "WordPress": "https://{}.wordpress.com", "Foursquare": "https://foursquare.com/{}",
-    "Mastodon": "https://mastodon.social/@{}", "Keybase": "https://keybase.io/{}",
-    "HackerNews": "https://news.ycombinator.com/user?id={}", "Roblox": "https://www.roblox.com/user.aspx?username={}",
-    "Xbox": "https://xboxgamertag.com/search/{}", "PSN": "https://psnprofiles.com/{}",
+    "Keybase": "https://keybase.io/{}", "Mastodon": "https://mastodon.social/@{}",
 }
 
 
-def esc(v):
-    return html.escape(str(v))
+def esc(v): return html.escape(str(v))
 
 
 def menu():
@@ -82,7 +76,6 @@ async def db_init():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL")
-        await db.execute("PRAGMA busy_timeout=5000")
         await db.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT, joined_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen TEXT DEFAULT CURRENT_TIMESTAMP)")
         await db.execute("CREATE TABLE IF NOT EXISTS searches (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, search_type TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         await db.execute("CREATE TABLE IF NOT EXISTS links (source TEXT, target TEXT, type TEXT)")
@@ -130,8 +123,7 @@ async def api(method, data=None, retries=2):
                         await asyncio.sleep(min(res.get("parameters", {}).get("retry_after", 5), 60)); continue
                     if r.status >= 500 and i < retries:
                         await asyncio.sleep(2 ** i); continue
-                    if r.status != 200 or not res.get("ok"):
-                        return None
+                    if r.status != 200 or not res.get("ok"): return None
                     return res
         except Exception:
             if i < retries: await asyncio.sleep(2 ** i)
@@ -162,24 +154,32 @@ async def email_check(value):
     email = value.strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email): return "❌ Некорректный email"
     domain = email.rsplit("@", 1)[1]
-    res = [f"📧 <b>Email:</b> <code>{esc(email)}</code>\nДомен: <code>{esc(domain)}</code>"]
-
+    res = [f"📧 <b>Email:</b> <code>{esc(email)}</code>", f"Домен: <code>{esc(domain)}</code>"]
     try:
         mx = [str(x.exchange).rstrip(".") for x in await asyncio.to_thread(dns.resolver.resolve, domain, "MX", lifetime=8)]
-        res.append(f"MX: {'✅' if mx else '❌'} ({len(mx)})")
-    except: res.append("MX: ❌")
+        res.append(f"<b>MX-серверы:</b>")
+        for m in mx[:5]: res.append(f"  • <code>{esc(m)}</code>")
+    except: res.append("MX: не найдены")
 
-    gravatar_url = f"https://www.gravatar.com/avatar/{__import__('hashlib').md5(email.encode()).hexdigest()}?d=404"
+    grav_url = f"https://www.gravatar.com/avatar/{hashlib.md5(email.encode()).hexdigest()}?d=404"
     try:
-        async with session.get(gravatar_url, timeout=aiohttp.ClientTimeout(total=5)) as r:
-            if r.status == 200: res.append("Gravatar: ✅ Найден профиль")
+        async with session.get(grav_url, timeout=aiohttp.ClientTimeout(total=5)) as r:
+            if r.status == 200: res.append("Gravatar: ✅ профиль найден")
     except: pass
 
-    for site, url_t in [("GitHub", "https://api.github.com/search/users?q={}"), ("Keybase", "https://keybase.io/_/api/1.0/user/lookup.json?email={}")]:
-        try:
-            async with session.get(url_t.format(quote(email)), headers=get_headers(), timeout=aiohttp.ClientTimeout(total=5)) as r:
-                if r.status == 200 and len(await r.text()) > 50: res.append(f"{site}: ✅")
-        except: pass
+    try:
+        async with session.get(f"https://api.github.com/search/users?q={quote(email)}", headers=get_headers(), timeout=aiohttp.ClientTimeout(total=5)) as r:
+            if r.status == 200:
+                d = await r.json()
+                if d.get("total_count", 0) > 0: res.append(f"GitHub: ✅ профилей {d['total_count']}")
+    except: pass
+
+    try:
+        async with session.get(f"https://keybase.io/_/api/1.0/user/lookup.json?email={quote(email)}", headers=get_headers(), timeout=aiohttp.ClientTimeout(total=5)) as r:
+            if r.status == 200:
+                d = await r.json()
+                if d.get("status", {}).get("code") == 0: res.append("Keybase: ✅ профиль найден")
+    except: pass
 
     return "\n".join(res)
 
@@ -188,27 +188,20 @@ async def phone_check(value):
     try:
         n = phonenumbers.parse(value, None)
         if not phonenumbers.is_possible_number(n): return "❌ Неверный формат"
-        valid = phonenumbers.is_valid_number(n)
         fmt = phonenumbers.format_number(n, phonenumbers.PhoneNumberFormat.E164)
         region = phonenumbers.region_code_for_number(n)
         kinds = {0: "Стационарный", 1: "Мобильный", 2: "Смешанный", 3: "Бесплатный", 8: "VoIP"}
-        res = [f"📱 <b>Телефон:</b> <code>{esc(fmt)}</code>\nРегион: <code>{esc(region)}</code>\nТип: <code>{kinds.get(phonenumbers.number_type(n), 'Другой')}</code>\nВалидный: {'✅' if valid else '❌'}"]
-
+        res = [f"📱 <b>Телефон:</b> <code>{esc(fmt)}</code>",
+               f"Регион: <code>{esc(region)}</code>",
+               f"Тип: <code>{kinds.get(phonenumbers.number_type(n), 'Другой')}</code>"]
         try:
             txt = await safe_get(f"https://htmlweb.ru/geo/api.php?json&telcod={re.sub(r'[^0-9]', '', fmt)}")
             if txt:
                 d = json.loads(txt)
                 if d.get("oper"): res.append(f"Оператор: <code>{esc(d['oper'])}</code>")
                 if d.get("region"): res.append(f"Регион: <code>{esc(d['region'])}</code>")
+                if d.get("country"): res.append(f"Страна: <code>{esc(d['country'])}</code>")
         except: pass
-
-        for site, url_t in [("Avito", "https://www.avito.ru/all?q={}"), ("VK", "https://vk.com/search?c[q]={}&c[section]=people")]:
-            try:
-                url = url_t.format(quote(fmt))
-                async with session.get(url, headers=get_headers(), timeout=aiohttp.ClientTimeout(total=6)) as r:
-                    if r.status == 200: res.append(f"{site}: <a href='{url}'>Проверить</a>")
-            except: pass
-
         return "\n".join(res)
     except: return "❌ Формат: +358401234567"
 
@@ -218,22 +211,23 @@ async def ip_check(value):
         ip = ipaddress.ip_address(value.strip())
         res = [f"🌐 <b>IP:</b> <code>{esc(ip)}</code>"]
         try:
-            async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,as,lat,lon,query", timeout=aiohttp.ClientTimeout(total=6)) as r:
+            async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,as,lat,lon", timeout=aiohttp.ClientTimeout(total=6)) as r:
                 d = await r.json()
                 if d.get("status") == "success":
                     res.append(f"Страна: <code>{esc(d.get('country'))}</code>")
+                    res.append(f"Регион: <code>{esc(d.get('regionName'))}</code>")
                     res.append(f"Город: <code>{esc(d.get('city'))}</code>")
                     res.append(f"ISP: <code>{esc(d.get('isp'))}</code>")
                     res.append(f"AS: <code>{esc(d.get('as'))}</code>")
-                    if "lat" in d:
-                        res.append(f"Карта: <a href='https://yandex.ru/maps/?pt={d['lon']},{d['lat']}&z=12'>Открыть</a>")
+                    if "lat" in d: res.append(f"Координаты: <code>{d['lat']}, {d['lon']}</code>")
         except: pass
         try:
             async with session.get(f"https://internetdb.shodan.io/{ip}", timeout=aiohttp.ClientTimeout(total=6)) as r:
                 if r.status == 200:
                     d = await r.json()
                     if d.get("ports"): res.append(f"Порты: <code>{esc(d['ports'])}</code>")
-                    if d.get("vulns"): res.append(f"⚠️ Уязвимости: <code>{esc(d['vulns'])}</code>")
+                    if d.get("hostnames"): res.append(f"Домены: <code>{esc(', '.join(d['hostnames']))}</code>")
+                    if d.get("vulns"): res.append(f"⚠️ Уязвимости: <code>{esc(', '.join(d['vulns']))}</code>")
         except: pass
         return "\n".join(res)
     except ValueError: return "❌ Некорректный IP"
@@ -245,17 +239,20 @@ async def domain_check(value):
     except: return "❌ Некорректный домен"
     if not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}", d): return "❌ Некорректный домен"
     res = [f"🏷 <b>Домен:</b> <code>{esc(d)}</code>"]
-    try:
-        ips = [str(x) for x in await asyncio.to_thread(dns.resolver.resolve, d, "A", lifetime=8)]
-        res.append(f"A: <code>{esc(', '.join(ips))}</code>")
-    except: res.append("A: ❌")
+    for rtype in ["A", "MX", "NS", "TXT"]:
+        try:
+            ans = await asyncio.to_thread(dns.resolver.resolve, d, rtype, lifetime=5)
+            vals = [str(x).rstrip(".") for x in ans][:5]
+            res.append(f"{rtype}: <code>{esc(', '.join(vals))}</code>")
+        except: pass
     try:
         info = await asyncio.to_thread(whois.whois, d)
-        res.append(f"Регистратор: <code>{esc(info.registrar or 'N/A')}</code>")
+        if info.registrar: res.append(f"Регистратор: <code>{esc(info.registrar)}</code>")
         created = info.creation_date
         if isinstance(created, list): created = created[0]
         if isinstance(created, datetime): created = created.strftime("%Y-%m-%d")
-        res.append(f"Создан: <code>{esc(created or 'N/A')}</code>")
+        if created: res.append(f"Создан: <code>{esc(created)}</code>")
+        if info.country: res.append(f"Страна: <code>{esc(info.country)}</code>")
     except: pass
     return "\n".join(res)
 
@@ -272,28 +269,121 @@ async def username_check(value):
                     found.append((name, url)); await db_add_link(u, url, name)
         except: pass
     await asyncio.gather(*[check(k, v) for k, v in SHERLOCK_SITES.items()])
-    if not found: return f"🔎 @{esc(u)}: ничего не найдено"
-    res = [f"🔎 <b>@{esc(u)}</b> — найдено на {len(found)} площадках:"]
-    for n, url in found: res.append(f"✅ <a href='{url}'>{n}</a>")
+    if not found: return f"🔎 @{esc(u)}: ничего не найдено на {len(SHERLOCK_SITES)} площадках"
+    res = [f"🔎 <b>@{esc(u)}</b> — найдено на {len(found)} из {len(SHERLOCK_SITES)}:"]
+    for n, url in found: res.append(f"  ✅ <a href='{url}'>{n}</a>")
     return "\n".join(res)
 
 
 async def fio_check(value):
-    q = quote(value)
+    value = value.strip()
+    if len(value) < 4: return "❌ Слишком короткий запрос"
+    parts = value.split()
+    if len(parts) < 2: return "❌ Введи ФИО (минимум 2 слова)"
+
     res = [f"🆔 <b>ФИО:</b> {esc(value)}", ""]
-    res.append(f"⚖️ <a href='https://sudact.ru/search/?q={q}'>Судебные дела (Sudact)</a>")
-    res.append(f"⚖️ <a href='https://sudrf.ru/index.php?id=300&fio={q}'>ГАС Правосудие</a>")
-    res.append(f"⚖️ <a href='https://kad.arbitr.ru/?query={q}'>Арбитраж</a>")
-    res.append(f"💰 <a href='https://fssp.gov.ru/iss/ip?firstname={q}'>ФССП (долги)</a>")
-    res.append(f"🏢 <a href='https://egrul.nalog.ru/'>ЕГРЮЛ</a>")
-    res.append(f"🏢 <a href='https://www.rusprofile.ru/search?query={q}'>Rusprofile</a>")
+
+    try:
+        sudact_url = f"https://sudact.ru/regular/doc/?regular-txt={quote(value)}&regular-case_doc=&regular-lawchunkinfo=&regular-date_from=&regular-date_to=&regular-workflow_stage=&regular-area=&regular-court=&regular-judge="
+        html_text = await safe_get(sudact_url, timeout=15)
+        if html_text and "captcha" in html_text.lower():
+            res.append("⚖️ <b>Sudact:</b> ⚠️ Капча, попробуй позже")
+        elif html_text:
+            matches = re.findall(r'<a href="(/regular/doc/[^"]+)"[^>]*>([^<]+)</a>', html_text)
+            if matches:
+                res.append(f"⚖️ <b>Sudact:</b> найдено {len(matches)} дел")
+                for href, title in matches[:5]:
+                    full_url = f"https://sudact.ru{href}"
+                    res.append(f"  • <a href='{full_url}'>{esc(title[:80])}</a>")
+            else:
+                res.append("⚖️ <b>Sudact:</b> дел не найдено")
+    except Exception as e:
+        res.append(f"⚖️ <b>Sudact:</b> ошибка ({esc(str(e)[:50])})")
+
+    try:
+        async with session.post(
+            "https://kad.arbitr.ru/Kad/SearchInstances",
+            json={
+                "Page": 1, "Count": 25, "Courts": [], "Text": value,
+                "DateFrom": None, "DateTo": None, "Sides": [],
+                "Judges": [], "CaseNumbers": []
+            },
+            headers={
+                "User-Agent": UA, "Content-Type": "application/json",
+                "Accept": "application/json", "Referer": "https://kad.arbitr.ru/"
+            },
+            timeout=aiohttp.ClientTimeout(total=15)
+        ) as r:
+            if r.status == 200:
+                d = await r.json()
+                total = d.get("TotalCount", 0)
+                if total > 0:
+                    res.append(f"⚖️ <b>Kad.Arbitr:</b> найдено {total} дел")
+                    for item in d.get("Result", [])[:5]:
+                        case_num = item.get("CaseNumber", "N/A")
+                        court = item.get("Court", "N/A")
+                        res.append(f"  • <code>{esc(case_num)}</code> — {esc(court)}")
+                else:
+                    res.append("⚖️ <b>Kad.Arbitr:</b> дел не найдено")
+            elif r.status == 403:
+                res.append("⚖️ <b>Kad.Arbitr:</b> ⚠️ Блокировка (IP/капча)")
+            else:
+                res.append(f"⚖️ <b>Kad.Arbitr:</b> статус {r.status}")
+    except Exception as e:
+        res.append(f"⚖️ <b>Kad.Arbitr:</b> ошибка ({esc(str(e)[:50])})")
+
+    try:
+        fssp_url = "https://fssp.gov.ru/iss/ip"
+        async with session.get(fssp_url, headers={"User-Agent": UA}, timeout=aiohttp.ClientTimeout(total=10)) as r:
+            if r.status == 200:
+                html_text = await r.text()
+                token = re.search(r'name="token"\s+value="([^"]+)"', html_text)
+                token_val = token.group(1) if token else ""
+                async with session.post(
+                    "https://fssp.gov.ru/iss/ip",
+                    data={
+                        "token": token_val, "is[extended]": 1,
+                        "is[fio]": value, "is[region]": "", "is[case]": "",
+                        "is[case_type]": 1, "is[date_from]": "", "is[date_to]": ""
+                    },
+                    headers={"User-Agent": UA, "Referer": fssp_url},
+                    timeout=aiohttp.ClientTimeout(total=15)
+                ) as r2:
+                    if r2.status == 200:
+                        result_html = await r2.text()
+                        if "не найдено" in result_html.lower() or "ничего не найдено" in result_html.lower():
+                            res.append("💰 <b>ФССП:</b> долгов не найдено")
+                        elif "fssp" in result_html.lower():
+                            count = result_html.count("Исполнительное производство")
+                            if count > 0:
+                                res.append(f"💰 <b>ФССП:</b> найдено {count} исполнительных производств")
+                            else:
+                                res.append("💰 <b>ФССП:</b> данные недоступны")
+                    else:
+                        res.append(f"💰 <b>ФССП:</b> статус {r2.status}")
+            else:
+                res.append(f"💰 <b>ФССП:</b> статус {r.status}")
+    except Exception as e:
+        res.append(f"💰 <b>ФССП:</b> ошибка ({esc(str(e)[:50])})")
+
+    if len(res) <= 2:
+        res.append("❌ Данные не найдены во всех источниках")
+
+    res.append("\n<i>Если источники закрыты капчей — попробуй через 5 минут.</i>")
     return "\n".join(res)
 
 
 async def inn_check(value):
     v = re.sub(r"\D", "", value)
     if len(v) not in (10, 12): return "❌ ИНН: 10 или 12 цифр"
-    return f"🆔 <b>ИНН:</b> <code>{esc(v)}</code>\n\n<a href='https://egrul.nalog.ru/'>ЕГРЮЛ</a>\n<a href='https://www.rusprofile.ru/search?query={v}'>Rusprofile</a>\n<a href='https://sbis.ru/contragents/{v}'>СБИС</a>"
+    res = [f"🆔 <b>ИНН:</b> <code>{esc(v)}</code>"]
+    try:
+        async with session.get(f"https://api-fns.ru/api/innfl?req={v}", headers=get_headers(), timeout=aiohttp.ClientTimeout(total=8)) as r:
+            if r.status == 200: res.append("ФНС: данные доступны")
+    except: pass
+    res.append(f"\n• <a href='https://egrul.nalog.ru/'>ЕГРЮЛ</a>")
+    res.append(f"• <a href='https://www.rusprofile.ru/search?query={v}'>Rusprofile</a>")
+    return "\n".join(res)
 
 
 async def snils_check(value):
@@ -303,7 +393,7 @@ async def snils_check(value):
 
 
 async def passport_check(value):
-    return f"🆔 <b>Паспорт:</b> <code>{esc(value)}</code>\n\n<a href='https://www.gosuslugi.ru/'>Госуслуги</a>\n<a href='https://мвд.рф/'>МВД</a>"
+    return f"🆔 <b>Паспорт:</b> <code>{esc(value)}</code>\n\n<a href='https://www.gosuslugi.ru/'>Госуслуги</a>"
 
 
 async def card_check(value):
@@ -328,7 +418,7 @@ async def card_check(value):
         luhn = s % 10 == 0
     except: pass
 
-    res = [f"💳 <b>Карта:</b> BIN <code>{bin_num}</code>", f"Бренд: <code>{brand}</code>", f"Luhn: {'✅' if luhn else '❌'}"]
+    res = [f"💳 <b>Карта:</b> BIN <code>{bin_num}</code>", f"Бренд: <code>{brand}</code>", f"Luhn: {'✅ валидна' if luhn else '❌ невалидна'}"]
     try:
         async with session.get(f"https://binlist.net/json/{bin_num}", timeout=aiohttp.ClientTimeout(total=10)) as r:
             if r.status == 200:
@@ -336,37 +426,62 @@ async def card_check(value):
                 if d.get("bank", {}).get("name"): res.append(f"Банк: <code>{esc(d['bank']['name'])}</code>")
                 if d.get("country", {}).get("name"): res.append(f"Страна: <code>{esc(d['country']['name'])}</code>")
                 if d.get("type"): res.append(f"Тип: <code>{esc(d['type'])}</code>")
+                if d.get("brand"): res.append(f"Уровень: <code>{esc(d['brand'])}</code>")
     except: pass
     return "\n".join(res)
 
 
 async def address_check(value):
     try:
-        async with session.get(f"https://nominatim.openstreetmap.org/search?q={quote(value)}&format=json&limit=1", headers={"User-Agent": "OSINT-Bot"}, timeout=aiohttp.ClientTimeout(total=10)) as r:
+        async with session.get(f"https://nominatim.openstreetmap.org/search?q={quote(value)}&format=json&limit=1&addressdetails=1", headers={"User-Agent": "OSINT-Bot"}, timeout=aiohttp.ClientTimeout(total=10)) as r:
             if r.status == 200:
                 data = await r.json()
                 if data:
-                    lat, lon = data[0]["lat"], data[0]["lon"]
-                    return f"📍 <b>Адрес найден</b>\n\n{esc(data[0]['display_name'])}\n\n<a href='https://yandex.ru/maps/?pt={lon},{lat}&z=18'>Яндекс.Карты</a>\n<a href='https://www.google.com/maps?q={lat},{lon}'>Google Maps</a>"
+                    d = data[0]
+                    lat, lon = d["lat"], d["lon"]
+                    addr = d.get("address", {})
+                    res = [f"📍 <b>Адрес:</b>", f"<code>{esc(d['display_name'])}</code>", ""]
+                    if addr.get("country"): res.append(f"Страна: <code>{esc(addr['country'])}</code>")
+                    if addr.get("city"): res.append(f"Город: <code>{esc(addr['city'])}</code>")
+                    if addr.get("road"): res.append(f"Улица: <code>{esc(addr['road'])}</code>")
+                    if addr.get("house_number"): res.append(f"Дом: <code>{esc(addr['house_number'])}</code>")
+                    res.append(f"Координаты: <code>{lat}, {lon}</code>")
+                    return "\n".join(res)
     except: pass
     return "❌ Адрес не найден"
 
 
 async def crypto_check(value):
     v = value.strip()
+    res = [f"₿ <b>Крипто-адрес:</b> <code>{esc(v)}</code>"]
     if re.fullmatch(r"^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}$", v):
-        return f"₿ <b>BTC:</b> <code>{esc(v)}</code>\n\n<a href='https://www.blockchain.com/btc/address/{v}'>Blockchain.com</a>"
-    if re.fullmatch(r"^0x[a-fA-F0-9]{40}$", v):
-        return f"Ξ <b>ETH:</b> <code>{esc(v)}</code>\n\n<a href='https://etherscan.io/address/{v}'>Etherscan</a>"
-    return "❌ Неизвестный формат (BTC/ETH)"
+        res.append("Тип: Bitcoin")
+        try:
+            async with session.get(f"https://blockchain.info/rawaddr/{v}?limit=5", timeout=aiohttp.ClientTimeout(total=8)) as r:
+                if r.status == 200:
+                    d = await r.json()
+                    if d.get("final_balance") is not None:
+                        res.append(f"Баланс: <code>{d['final_balance']/100000000} BTC</code>")
+                    if d.get("n_tx") is not None: res.append(f"Транзакций: <code>{d['n_tx']}</code>")
+        except: pass
+    elif re.fullmatch(r"^0x[a-fA-F0-9]{40}$", v):
+        res.append("Тип: Ethereum")
+        try:
+            async with session.get(f"https://api.etherscan.io/api?module=account&action=balance&address={v}&tag=latest", timeout=aiohttp.ClientTimeout(total=8)) as r:
+                if r.status == 200:
+                    d = await r.json()
+                    if d.get("result"): res.append(f"Баланс: <code>{int(d['result'])/1e18} ETH</code>")
+        except: pass
+    else:
+        return "❌ Неизвестный формат адреса (BTC/ETH)"
+    return "\n".join(res)
 
 
 async def graph_check(value):
     links = await db_get_links(value.strip().lstrip("@"))
     if not links: return "🕸 Связей не найдено"
-    res = [f"🕸 <b>Граф:</b> {esc(value)}"]
-    for t, typ in links:
-        res.append(f"• [{esc(typ)}] <a href='{t}'>link</a>")
+    res = [f"🕸 <b>Граф для:</b> {esc(value)}"]
+    for t, typ in links: res.append(f"• [{esc(typ)}] {esc(t)}")
     return "\n".join(res)
 
 
